@@ -415,11 +415,165 @@ def verify_chain(
     )
 
 
+# -- incremental verification (B2-M2-C4-H1, CCR-C1: design V3 with REV-1) ---------------------
+
+
+class VerifierState(StrEnum):
+    OPEN = "OPEN"
+    SATURATED = "SATURATED"
+    FINISHED = "FINISHED"
+    FAILED = "FAILED"
+
+
+class IncrementalChainVerifier:
+    """Feed record lines one at a time; :meth:`finish` returns the report :func:`verify_chain` would.
+
+    For every configuration and every line sequence ``L`` with ``len(L) <= max_records``,
+    feeding the elements of ``L`` in order and then calling :meth:`finish` gives a
+    :class:`ChainReport` equal to ``verify_chain(list(L), ...)`` with the same arguments. The
+    verifier wraps the same private ``_Verifier``; :func:`verify_chain` itself is unchanged.
+
+    Differences from the batch function:
+
+    * there is no input container, so the batch ``lines`` type check does not apply; every fed
+      element is handled exactly as a list element (content problems are issues, never raised);
+    * the record budget is enforced per call: feed number ``max_records + 1`` raises
+      ``RECORD_BUDGET_EXCEEDED "lines"`` (batch refuses before parsing); no report is ever
+      produced for an over-budget input;
+    * the key rings and ``readable_labels`` are snapshotted at construction.
+
+    States: ``OPEN`` -> ``SATURATED`` (``max_issues`` reached: later lines are counted but not
+    processed, as batch stops processing) -> ``FINISHED`` (one report returned) or ``FAILED``
+    (budget refusal or any exception escaping processing or finalization; no report, ever).
+    After ``FINISHED`` or ``FAILED`` every call raises ``INPUT_TYPE_INVALID`` with the path
+    ``verifier:finished`` or ``verifier:failed``.
+
+    Finalization is fail-first (REV-1): the state becomes ``FAILED`` before any finalization
+    step and ``FINISHED`` only after the report is fully constructed. Nothing is caught there,
+    so every exception propagates unchanged and leaves the verifier ``FAILED``; a re-entrant
+    call during finalization is rejected. The object is not thread-safe and cannot be pickled
+    or copied, so verification state cannot be forked. It holds no fed line.
+    """
+
+    __slots__ = ("_fed", "_max_records", "_state", "_verifier")
+
+    def __init__(
+        self,
+        *,
+        chain_keys: object,
+        auth_keys: object,
+        expected_chain_id: object = None,
+        readable_labels: object = None,
+        max_issues: object = DEFAULT_MAX_ISSUES,
+        max_records: object = DEFAULT_MAX_RECORDS,
+    ) -> None:
+        # The batch configuration checks, in the batch order, minus the two container checks
+        # (the ``lines`` type and length), with the same codes and fixed paths.
+        chain_ring = _require_chain_keyring(chain_keys)
+        auth_ring = _require_auth_keyring(auth_keys)
+        for chain_key in chain_ring.values():
+            for auth_key in auth_ring.values():
+                if chain_key._same_material(auth_key):
+                    raise StorageError(StorageErrorCode.KEYS_NOT_INDEPENDENT, "keys")
+        if expected_chain_id is not None and (
+            type(expected_chain_id) is not str or len(expected_chain_id) != 32
+            or any(c not in "0123456789abcdef" for c in expected_chain_id)
+        ):
+            raise StorageError(StorageErrorCode.INPUT_TYPE_INVALID, "expected_chain_id")
+        if type(max_issues) is not int or not 1 <= max_issues <= MAX_ISSUES_LIMIT:
+            raise StorageError(StorageErrorCode.INPUT_TYPE_INVALID, "max_issues")
+        if type(max_records) is not int or not 1 <= max_records <= MAX_RECORDS_LIMIT:
+            raise StorageError(StorageErrorCode.INPUT_TYPE_INVALID, "max_records")
+        if readable_labels is not None and type(readable_labels) not in (set, frozenset):
+            raise StorageError(StorageErrorCode.INPUT_TYPE_INVALID, "readable_labels")
+
+        labels = None if readable_labels is None else frozenset(readable_labels)  # type: ignore[arg-type]
+        verifier = _Verifier(dict(chain_ring), dict(auth_ring), expected_chain_id, labels, max_issues)  # type: ignore[arg-type]
+        if not chain_ring or not auth_ring:
+            verifier.authenticated = False
+        self._verifier = verifier
+        self._max_records = max_records
+        self._fed = 0
+        self._set_state(VerifierState.OPEN)
+
+    @property
+    def state(self) -> VerifierState:
+        return self._state
+
+    def _set_state(self, state: VerifierState) -> None:
+        # The single place where the state changes.
+        self._state = state
+
+    def _refuse_if_closed(self) -> None:
+        if self._state is VerifierState.FINISHED:
+            raise StorageError(StorageErrorCode.INPUT_TYPE_INVALID, "verifier:finished")
+        if self._state is VerifierState.FAILED:
+            raise StorageError(StorageErrorCode.INPUT_TYPE_INVALID, "verifier:failed")
+
+    def feed(self, data: object) -> None:
+        """Verify the next record line (bytes ending in ``\\n``, as for :func:`verify_chain`)."""
+        self._refuse_if_closed()
+        if self._fed + 1 > self._max_records:
+            self._set_state(VerifierState.FAILED)
+            raise StorageError(StorageErrorCode.RECORD_BUDGET_EXCEEDED, "lines")
+        self._fed += 1
+        if self._state is VerifierState.SATURATED:
+            return  # batch stops processing at the issue cut-off; the line is only counted
+        try:
+            self._verifier.line(self._fed - 1, data)
+        except _TooManyIssues:
+            self._set_state(VerifierState.SATURATED)
+        except BaseException:
+            self._set_state(VerifierState.FAILED)
+            raise
+
+    def finish(self) -> ChainReport:
+        """Return the report for the lines fed so far; the verifier is then closed."""
+        self._refuse_if_closed()
+        # REV-1 step 1: fail-first; from here every exit except the final return leaves FAILED.
+        self._set_state(VerifierState.FAILED)
+        verifier = self._verifier
+        # REV-1 step 2: finalization exactly as batch (B3, B5). With nothing fed the issue list
+        # is empty and max_issues >= 1, so the EMPTY_CHAIN issue cannot reach the issue limit.
+        if self._fed == 0:
+            verifier.issue(0, None, StorageErrorCode.EMPTY_CHAIN, ChainStatus.UNVERIFIABLE)
+        if not verifier.authenticated and verifier.status is not ChainStatus.DAMAGED:
+            verifier.status = ChainStatus.UNVERIFIABLE  # F9: no "valid" without authentication
+        # REV-1 step 3: the complete report (B6).
+        last = verifier.last
+        report = ChainReport(
+            status=verifier.status,
+            issues=tuple(verifier.issues),
+            records=verifier.records,
+            segments=verifier.segments,
+            last_seq=None if last is None else last.seq,
+            last_record_digest=None if last is None else last.record_digest,
+            authenticated=verifier.authenticated and verifier.status is not ChainStatus.UNVERIFIABLE,
+        )
+        # REV-1 step 4: only now FINISHED, then return.
+        self._set_state(VerifierState.FINISHED)
+        return report
+
+    def __repr__(self) -> str:
+        return f"IncrementalChainVerifier(state={self._state.value})"
+
+    def __reduce_ex__(self, protocol: object) -> Any:
+        raise TypeError("IncrementalChainVerifier cannot be pickled")
+
+    def __copy__(self) -> Any:
+        raise TypeError("IncrementalChainVerifier cannot be copied")
+
+    def __deepcopy__(self, memo: object) -> Any:
+        raise TypeError("IncrementalChainVerifier cannot be copied")
+
+
 __all__ = [
     "DEFAULT_MAX_ISSUES",
     "DEFAULT_MAX_RECORDS",
     "ChainIssue",
     "ChainReport",
     "ChainStatus",
+    "IncrementalChainVerifier",
+    "VerifierState",
     "verify_chain",
 ]
