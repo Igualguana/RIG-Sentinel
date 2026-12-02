@@ -1,6 +1,7 @@
-"""Genesis B2-M2-C4-H1 / CCR-C1: ``IncrementalChainVerifier`` (design V3 with REV-1).
+"""Genesis B2-M2-C4-H1 / CCR-C1: ``IncrementalChainVerifier`` (design V3 with REV-1 and REV-2).
 
-Equivalence matrix EQ-1 to EQ-16 against the batch :func:`verify_chain`:
+Equivalence matrix EQ-1 to EQ-19 against the batch :func:`verify_chain`
+(EQ-17 to EQ-19 and EQ-10b: REV-2 fail-first ``feed`` and the configuration snapshot):
 
 * EQ-1   every existing ``verify_chain`` call in the C1, C1-H1 and C3 suites, compared live
 * EQ-2   empty input under every keyring combination (plus ``max_issues=1``)
@@ -756,3 +757,184 @@ def test_eq16_reentrant_calls_during_finalization_are_rejected(monkeypatch):
     assert verifier.state is VerifierState.FINISHED
     assert report == verify_chain(lines, **rings())
     refused(verifier.finish, "verifier:finished")
+
+
+# --- EQ-10b: the shallow configuration snapshot relies on immutable keys (I-V3-16) ----------------
+
+
+@pytest.mark.parametrize("attribute", ["_material", "_purpose", "_key_id", "unexpected"])
+def test_eq10b_audit_keys_are_immutable(attribute):
+    for key in (c1.chain_key(), auth_key()):
+        with pytest.raises(AttributeError):
+            setattr(key, attribute, b"x")
+
+
+# --- EQ-17 to EQ-19: REV-2 fail-first feed (I-V3-13 to I-V3-15) ----------------------------------
+
+
+def _fault_on_state(monkeypatch, target, exception, *, nth=1):
+    """Make the nth write of ``target`` through the state seam raise ``exception``."""
+    original = IncrementalChainVerifier._set_state
+    seen = {"count": 0}
+
+    def set_state(self, state):
+        if state is target:
+            seen["count"] += 1
+            if seen["count"] == nth:
+                raise exception
+        original(self, state)
+
+    monkeypatch.setattr(IncrementalChainVerifier, "_set_state", set_state)
+
+
+@pytest.mark.parametrize("exception_type", [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_eq17a_exception_from_processing_leaves_failed(monkeypatch, exception_type):
+    injected = exception_type()
+    lines = c1.Chain().event().lines
+    verifier = _open_with(lines[:1])
+    monkeypatch.setattr(cv._Verifier, "line", lambda self, index, data: (_ for _ in ()).throw(injected))
+    with pytest.raises(exception_type) as info:
+        verifier.feed(lines[1])
+    assert info.value is injected
+    monkeypatch.undo()
+    _assert_failed_closed(verifier)
+
+
+@pytest.mark.parametrize("exception_type", [Injected, KeyboardInterrupt])
+def test_eq17b_fault_on_the_open_write_leaves_failed(monkeypatch, exception_type):
+    injected = exception_type()
+    lines = c1.Chain().event().lines
+    verifier = _open_with(lines[:1])
+    _fault_on_state(monkeypatch, VerifierState.OPEN, injected)
+    with pytest.raises(exception_type) as info:
+        verifier.feed(lines[1])
+    assert info.value is injected
+    monkeypatch.undo()
+    _assert_failed_closed(verifier)
+
+
+@pytest.mark.parametrize("path", ["cut-off", "already-saturated"])
+def test_eq17c_fault_on_a_saturated_write_leaves_failed(monkeypatch, path):
+    injected = Injected(path)
+    verifier = _open_with([GARBAGE] if path == "cut-off" else [GARBAGE] * 2, max_issues=1)
+    assert verifier.state is (VerifierState.OPEN if path == "cut-off" else VerifierState.SATURATED)
+    _fault_on_state(monkeypatch, VerifierState.SATURATED, injected)
+    with pytest.raises(Injected) as info:
+        verifier.feed(GARBAGE)
+    assert info.value is injected
+    monkeypatch.undo()
+    _assert_failed_closed(verifier)
+
+
+@pytest.mark.parametrize("second_interrupt_at_write", [None, 1, 2, 3])
+def test_eq17d_d1_regression_swallowed_interrupts_never_yield_chain_valid(monkeypatch, second_interrupt_at_write):
+    # D1: line 0 is not a genesis record. Processing of line 0 is interrupted and, optionally, a second
+    # interrupt lands on the nth state write of that same feed() call (the old handler window). The
+    # caller swallows every interrupt and keeps feeding. No path may ever report CHAIN_VALID.
+    lines = [b"not a genesis record\n"] + c1.Chain().event().event().lines[1:]
+    assert verify_chain(lines, **rings()).status is ChainStatus.DAMAGED
+    verifier = IncrementalChainVerifier(**rings())
+    original_line, original_set = cv._Verifier.line, IncrementalChainVerifier._set_state
+    writes = {"count": 0}
+
+    def interrupted_line(self, index, data):
+        raise KeyboardInterrupt
+
+    def interrupted_set(self, state):
+        writes["count"] += 1
+        if writes["count"] == second_interrupt_at_write:
+            raise KeyboardInterrupt
+        original_set(self, state)
+
+    monkeypatch.setattr(cv._Verifier, "line", interrupted_line)
+    monkeypatch.setattr(IncrementalChainVerifier, "_set_state", interrupted_set)
+    try:
+        verifier.feed(lines[0])
+    except KeyboardInterrupt:
+        pass  # the caller swallows the interrupt(s)
+    monkeypatch.undo()
+    del original_line, original_set
+    for data in lines[1:]:
+        try:
+            verifier.feed(data)
+        except StorageError as error:
+            assert (error.code, error.path) == (StorageErrorCode.INPUT_TYPE_INVALID, "verifier:failed")
+    try:
+        report = verifier.finish()
+    except StorageError as error:
+        assert (error.code, error.path) == (StorageErrorCode.INPUT_TYPE_INVALID, "verifier:failed")
+        return
+    # Only an interrupt before the fail-first write leaves nothing consumed; the caller then fed
+    # lines[1:] itself, and the result must be exactly the batch result for that input.
+    assert report.status is not ChainStatus.CHAIN_VALID
+    assert report == verify_chain(lines[1:], **rings())
+
+
+@pytest.mark.parametrize("exception_type", [Injected, KeyboardInterrupt])
+def test_eq17e_fault_on_the_fail_first_write_consumes_nothing(monkeypatch, exception_type):
+    # MV-20 killer: a fault while writing FAILED (step 1) must leave the counter and the verifier untouched.
+    injected = exception_type()
+    lines = c1.Chain().event().event().lines
+    verifier = _open_with(lines[:1], max_records=len(lines))
+    _fault_on_state(monkeypatch, VerifierState.FAILED, injected)
+    with pytest.raises(exception_type) as info:
+        verifier.feed(lines[1])
+    assert info.value is injected
+    monkeypatch.undo()
+    assert verifier.state is VerifierState.OPEN
+    for data in lines[1:]:  # the same line again: nothing was counted or processed
+        verifier.feed(data)
+    assert verifier.finish() == verify_chain(lines, **rings(), max_records=len(lines))
+
+
+@pytest.mark.parametrize("hook", ["chain_mac", "line"])
+@pytest.mark.parametrize("reentry", ["finish", "feed"])
+def test_eq18_d2_d3_regression_reentry_during_feed_is_rejected(monkeypatch, hook, reentry):
+    lines = c1.Chain().event().event().lines
+    if reentry == "finish":
+        lines[1] = _with_bad_mac(lines[1])  # D2: the re-entrant report must never be CHAIN_VALID
+    verifier = IncrementalChainVerifier(**rings())
+    original = getattr(cv._Verifier, hook)
+    outcomes = []
+
+    def reentrant(self, index, *args):
+        if index == 1 and not outcomes:
+            call = verifier.finish if reentry == "finish" else (lambda: verifier.feed(lines[2]))
+            try:
+                outcomes.append(call())
+            except StorageError as error:
+                outcomes.append((error.code, error.path))
+        return original(self, index, *args)
+
+    monkeypatch.setattr(cv._Verifier, hook, reentrant)
+    for data in lines:
+        verifier.feed(data)
+    monkeypatch.undo()
+    assert outcomes == [(StorageErrorCode.INPUT_TYPE_INVALID, "verifier:failed")]
+    assert verifier.state is VerifierState.OPEN
+    assert verifier.finish() == verify_chain(lines, **rings())
+
+
+def _with_bad_mac(line):
+    record = json.loads(line)
+    mac = record["chain_auth"]["mac"]
+    record["chain_auth"]["mac"] = ("0" if mac[0] != "0" else "1") + mac[1:]
+    return c1.canonical_json(record) + b"\n"
+
+
+@pytest.mark.parametrize("start", ["open", "saturated-cut-off"])
+def test_eq19_state_is_failed_while_a_line_is_processed(monkeypatch, start):
+    verifier = IncrementalChainVerifier(**rings(), max_issues=1 if start != "open" else DEFAULT_MAX_ISSUES)
+    original = cv._Verifier.line
+    seen = []
+
+    def observe(self, index, data):
+        seen.append(verifier.state)
+        return original(self, index, data)
+
+    monkeypatch.setattr(cv._Verifier, "line", observe)
+    lines = c1.Chain().event().lines if start == "open" else [GARBAGE] * 2
+    for data in lines:
+        verifier.feed(data)
+    assert seen == [VerifierState.FAILED] * len(lines)
+    assert verifier.state is (VerifierState.OPEN if start == "open" else VerifierState.SATURATED)

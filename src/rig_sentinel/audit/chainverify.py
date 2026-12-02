@@ -451,8 +451,12 @@ class IncrementalChainVerifier:
     Finalization is fail-first (REV-1): the state becomes ``FAILED`` before any finalization
     step and ``FINISHED`` only after the report is fully constructed. Nothing is caught there,
     so every exception propagates unchanged and leaves the verifier ``FAILED``; a re-entrant
-    call during finalization is rejected. The object is not thread-safe and cannot be pickled
-    or copied, so verification state cannot be forked. It holds no fed line.
+    call during finalization is rejected. Feeding is fail-first too (REV-2): the state is
+    ``FAILED`` while a line is processed and returns to ``OPEN`` or ``SATURATED`` only after
+    the line is fully processed, so an exception (including an interrupt) during ``feed`` leaves
+    the verifier ``FAILED`` and a re-entrant call during ``feed`` is rejected. ``FAILED`` is
+    otherwise terminal. The object is not thread-safe and cannot be pickled or copied, so
+    verification state cannot be forked. It holds no fed line.
     """
 
     __slots__ = ("_fed", "_max_records", "_state", "_verifier")
@@ -516,16 +520,21 @@ class IncrementalChainVerifier:
         if self._fed + 1 > self._max_records:
             self._set_state(VerifierState.FAILED)
             raise StorageError(StorageErrorCode.RECORD_BUDGET_EXCEEDED, "lines")
-        self._fed += 1
-        if self._state is VerifierState.SATURATED:
-            return  # batch stops processing at the issue cut-off; the line is only counted
-        try:
-            self._verifier.line(self._fed - 1, data)
-        except _TooManyIssues:
+        resume = self._state  # OPEN or SATURATED: the guards above refused every other state
+        # REV-2 step 1: fail-first, before the counter or the verifier is touched. From here every
+        # exit except the two step-4 writes leaves FAILED, and a re-entrant call is rejected.
+        self._set_state(VerifierState.FAILED)
+        self._fed += 1  # step 2
+        if resume is VerifierState.SATURATED:
+            # Batch stops processing at the issue cut-off; the line is only counted (step 4).
             self._set_state(VerifierState.SATURATED)
-        except BaseException:
-            self._set_state(VerifierState.FAILED)
-            raise
+            return
+        try:
+            self._verifier.line(self._fed - 1, data)  # step 3: exactly as batch
+        except _TooManyIssues:  # the batch cut-off signal; nothing else is caught
+            self._set_state(VerifierState.SATURATED)
+            return
+        self._set_state(VerifierState.OPEN)  # step 4: only after the line is fully processed
 
     def finish(self) -> ChainReport:
         """Return the report for the lines fed so far; the verifier is then closed."""
