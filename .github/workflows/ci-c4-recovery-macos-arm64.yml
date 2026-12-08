@@ -1,0 +1,176 @@
+name: RIG Sentinel C4 recovery macOS Apple Silicon
+
+# Genesis B2-M2-C4-H1: the C4 recovery tests and mutants on Apple Silicon. Kept in its own workflow, like
+# ci-macos-arm64.yml and ci-c3-macos-arm64.yml, so runner-capacity delays do not hold up the other C4 jobs. The
+# runner label is pinned to macos-26 (not the moving macos-latest); the job fails unless both the runner and the
+# interpreter are arm64, so an x86_64 or Rosetta environment can never be reported as Apple Silicon evidence.
+# Python 3.13 only (founder decision R-F3 option (a), H-23: a documented coverage deviation; C4-specific arm64
+# evidence for Python 3.11 and 3.12 is not produced). These checks are NOT required by branch protection; the 56
+# required checks are unchanged. Existing workflows are not changed.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: c4-recovery-macos-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  c4-recovery-tests:
+    name: C4 recovery tests / ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-26
+        python:
+          - "3.13"
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6 (v6.1.0)
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (v6.3.0)
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Record system information
+        run: |
+          set -euo pipefail
+          mkdir -p c4-evidence
+          {
+            echo "uname -a: $(uname -a)"
+            echo "uname -m: $(uname -m)"
+            echo "uid: $(id -u)"
+            echo "ImageOS: ${ImageOS:-unknown}"
+            echo "ImageVersion: ${ImageVersion:-unknown}"
+            python -VV
+            python -c "import platform; print('interpreter machine:', platform.machine())"
+          } | tee c4-evidence/system-info.txt
+
+      - name: Require a native arm64 runner and interpreter and a non-root user
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          python -c "import platform, sys; m = platform.machine(); print('interpreter machine:', m); sys.exit(0 if m == 'arm64' else 1)"
+          test "$(id -u)" != "0"
+
+      - name: Install RIG Sentinel (non-editable) and development dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install ".[dev]"
+          python -m pip freeze | tee c4-evidence/pip-freeze.txt
+
+      - name: Run the C4 tests (native tier included)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          python -m pytest -q -p no:cacheprovider -rs -W error::Warning --junitxml=c4-evidence/c4-junit.xml tests/test_audit_c4_recovery.py 2>&1 | tee c4-evidence/c4-tests.log
+
+      - name: Require C4 coverage (macos; all 8 native tests; no skips)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          python scripts/ci/assert_c4_recovery_coverage.py --junit c4-evidence/c4-junit.xml --profile macos 2>&1 | tee c4-evidence/c4-coverage.txt
+
+      - name: Upload C4 test evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6 (v6.0.0)
+        with:
+          name: c4-tests-${{ matrix.os }}-arm64-py${{ matrix.python }}
+          path: c4-evidence/
+          if-no-files-found: error
+          retention-days: 90
+
+  c4-recovery-mutants:
+    name: C4 recovery mutants (portable) / ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-26
+        python:
+          - "3.13"
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6 (v6.1.0)
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (v6.3.0)
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Record system information and require a native arm64 runner and interpreter
+        run: |
+          set -euo pipefail
+          mkdir -p c4-evidence
+          {
+            echo "uname -a: $(uname -a)"
+            echo "uid: $(id -u)"
+            echo "ImageOS: ${ImageOS:-unknown}"
+            echo "ImageVersion: ${ImageVersion:-unknown}"
+            python -VV
+          } | tee c4-evidence/system-info.txt
+          test "$(uname -m)" = "arm64"
+          python -c "import platform, sys; m = platform.machine(); print('interpreter machine:', m); sys.exit(0 if m == 'arm64' else 1)"
+          test "$(id -u)" != "0"
+
+      - name: Install RIG Sentinel (non-editable) and development dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install ".[dev]"
+          python -m pip freeze | tee c4-evidence/pip-freeze.txt
+
+      - name: Validate the mutant table (33 ids, killing tests, anchors)
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          python scripts/ci/c4_recovery_mutants.py --profile portable --list | tee c4-evidence/c4-mutants-portable-list.txt
+
+      - name: Run the C4 portable mutants (all 33 variants; every mutant must be caught)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          python scripts/ci/c4_recovery_mutants.py --profile portable 2>&1 | tee c4-evidence/c4-mutants-portable.log
+          python scripts/ci/assert_c4_recovery_coverage.py --mutants-log c4-evidence/c4-mutants-portable.log --mutant-profile portable
+
+      - name: Upload C4 mutant evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6 (v6.0.0)
+        with:
+          name: c4-mutants-${{ matrix.os }}-arm64-py${{ matrix.python }}
+          path: c4-evidence/
+          if-no-files-found: error
+          retention-days: 90
