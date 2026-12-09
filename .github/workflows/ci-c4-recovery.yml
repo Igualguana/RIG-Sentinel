@@ -1,0 +1,195 @@
+name: RIG Sentinel C4 recovery
+
+# Genesis B2-M2-C4-H1: the read-only recovery classifier, advisory inspect() and full-chain file verifier
+# (src/rig_sentinel/audit/recovery.py). Linux x86_64, macOS Intel x86_64 and Windows x64 (portable tier only).
+# Apple Silicon runs in ci-c4-recovery-macos-arm64.yml (runner-capacity isolation; Python 3.13 only, R-F3 (a)).
+# These checks are NOT required by branch protection; the 56 required checks are unchanged. Every verification
+# step fails the job on a failed, skipped (outside the documented policy), missing or uncollected test, on a
+# surviving or unapplied mutant, on a timeout and on cancellation; nothing here uses continue-on-error or
+# "|| true". Existing workflows are not changed.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: c4-recovery-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  c4-recovery-tests:
+    name: C4 recovery tests / ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: "3.11", profile: linux, arch: x86_64 }
+          - { os: ubuntu-24.04, python: "3.12", profile: linux, arch: x86_64 }
+          - { os: ubuntu-24.04, python: "3.13", profile: linux, arch: x86_64 }
+          - { os: ubuntu-26.04, python: "3.13", profile: linux, arch: x86_64 }
+          - { os: macos-15-intel, python: "3.11", profile: macos, arch: x86_64 }
+          - { os: macos-15-intel, python: "3.12", profile: macos, arch: x86_64 }
+          - { os: macos-15-intel, python: "3.13", profile: macos, arch: x86_64 }
+          - { os: windows-2025, python: "3.11", profile: windows-portable, arch: AMD64 }
+          - { os: windows-2025, python: "3.12", profile: windows-portable, arch: AMD64 }
+          - { os: windows-2025, python: "3.13", profile: windows-portable, arch: AMD64 }
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6 (v6.1.0)
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (v6.3.0)
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Record system information
+        run: |
+          set -euo pipefail
+          mkdir -p c4-evidence
+          {
+            echo "uname -a: $(uname -a)"
+            echo "uname -m: $(uname -m)"
+            echo "uid: $(id -u)"
+            echo "ImageOS: ${ImageOS:-unknown}"
+            echo "ImageVersion: ${ImageVersion:-unknown}"
+            python -VV
+            python -c "import platform; print('interpreter machine:', platform.machine())"
+          } | tee c4-evidence/system-info.txt
+
+      - name: Require the expected architecture and a non-root user
+        run: |
+          set -euo pipefail
+          python -c "import platform, sys; m = platform.machine(); print('interpreter machine:', m); sys.exit(0 if m == '${{ matrix.arch }}' else 1)"
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            test "$(uname -m)" = "${{ matrix.arch }}"
+            test "$(id -u)" != "0"
+          fi
+
+      - name: Install RIG Sentinel (non-editable) and development dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install ".[dev]"
+          python -m pip freeze | tee c4-evidence/pip-freeze.txt
+
+      - name: Run the C4 tests (native tier on POSIX, portable tier everywhere)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          python -m pytest -q -p no:cacheprovider -rs -W error::Warning --junitxml=c4-evidence/c4-junit.xml tests/test_audit_c4_recovery.py 2>&1 | tee c4-evidence/c4-tests.log
+
+      - name: Require C4 coverage (${{ matrix.profile }}; skipped, missing or failed means failed)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          python scripts/ci/assert_c4_recovery_coverage.py --junit c4-evidence/c4-junit.xml --profile ${{ matrix.profile }} 2>&1 | tee c4-evidence/c4-coverage.txt
+
+      - name: Upload C4 test evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6 (v6.0.0)
+        with:
+          name: c4-tests-${{ matrix.os }}-py${{ matrix.python }}
+          path: c4-evidence/
+          if-no-files-found: error
+          retention-days: 90
+
+  c4-recovery-mutants:
+    name: C4 recovery mutants (portable) / ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: "3.11", arch: x86_64 }
+          - { os: ubuntu-24.04, python: "3.12", arch: x86_64 }
+          - { os: ubuntu-24.04, python: "3.13", arch: x86_64 }
+          - { os: macos-15-intel, python: "3.11", arch: x86_64 }
+          - { os: macos-15-intel, python: "3.12", arch: x86_64 }
+          - { os: macos-15-intel, python: "3.13", arch: x86_64 }
+          - { os: windows-2025, python: "3.11", arch: AMD64 }
+          - { os: windows-2025, python: "3.12", arch: AMD64 }
+          - { os: windows-2025, python: "3.13", arch: AMD64 }
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6 (v6.1.0)
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (v6.3.0)
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Record system information and require the expected architecture
+        run: |
+          set -euo pipefail
+          mkdir -p c4-evidence
+          {
+            echo "uname -a: $(uname -a)"
+            echo "uid: $(id -u)"
+            echo "ImageOS: ${ImageOS:-unknown}"
+            echo "ImageVersion: ${ImageVersion:-unknown}"
+            python -VV
+          } | tee c4-evidence/system-info.txt
+          python -c "import platform, sys; m = platform.machine(); print('interpreter machine:', m); sys.exit(0 if m == '${{ matrix.arch }}' else 1)"
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            test "$(uname -m)" = "${{ matrix.arch }}"
+            test "$(id -u)" != "0"
+          fi
+
+      # Non-editable, as in the C2 and C3 mutant jobs: the runner's import probe requires its temporary mutated
+      # copy of src/ to be the code under test.
+      - name: Install RIG Sentinel (non-editable) and development dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install ".[dev]"
+          python -m pip freeze | tee c4-evidence/pip-freeze.txt
+
+      - name: Validate the mutant table (33 ids, killing tests, anchors)
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          python scripts/ci/c4_recovery_mutants.py --profile portable --list | tee c4-evidence/c4-mutants-portable-list.txt
+
+      - name: Run the C4 portable mutants (all 33 variants; every mutant must be caught)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          python scripts/ci/c4_recovery_mutants.py --profile portable 2>&1 | tee c4-evidence/c4-mutants-portable.log
+          python scripts/ci/assert_c4_recovery_coverage.py --mutants-log c4-evidence/c4-mutants-portable.log --mutant-profile portable
+
+      - name: Upload C4 mutant evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6 (v6.0.0)
+        with:
+          name: c4-mutants-${{ matrix.os }}-py${{ matrix.python }}
+          path: c4-evidence/
+          if-no-files-found: error
+          retention-days: 90

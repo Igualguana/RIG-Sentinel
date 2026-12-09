@@ -51,6 +51,7 @@ def test_expected_audit_modules_exist():
         "keyfile.py", "safepath.py",
         # B2-M2-C3: the persistent writer; it reaches the filesystem only through safepath.py.
         "jsonl.py",
+        "recovery.py",  # B2-M2-C4: read-only recovery classifier and verifier; reaches the filesystem only through safepath.py
     }
 
 
