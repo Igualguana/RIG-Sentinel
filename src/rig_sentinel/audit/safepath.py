@@ -1548,7 +1548,7 @@ def _lock_open_problem(error: OSError) -> tuple[StorageErrorCode, str]:
     return (StorageErrorCode.STORAGE_UNAVAILABLE, "lock:open")
 
 
-def _posix_open_lock_file(dfd: int) -> tuple[int | None, tuple[StorageErrorCode, str] | None]:
+def _posix_open_lock_file(dfd: int, *, create: bool = True) -> tuple[int | None, tuple[StorageErrorCode, str] | None]:
     """Open the existing lock file, or create it once and then open it (no retry loop)."""
     try:
         return _posix_open_lock_fd(dfd), None
@@ -1556,6 +1556,8 @@ def _posix_open_lock_file(dfd: int) -> tuple[int | None, tuple[StorageErrorCode,
         pass
     except OSError as error:
         return None, _lock_open_problem(error)
+    if not create:
+        return None, (StorageErrorCode.LOCK_INVALID, "lock:absent")
     problem = _posix_create_lock_file(dfd)
     if problem is not None:
         return None, problem
@@ -1610,7 +1612,8 @@ def _held_lock_problem(fd: int, dfd: int, locked: _Identity, uid: int) -> str | 
 class WriterLock(_Guarded):
     """An exclusive, non-blocking, advisory writer lock on one chain directory (POSIX only).
 
-    Obtain it only from :meth:`ChainDirectory.acquire_writer_lock`. It excludes other cooperating RIG
+    Obtain it only from :meth:`ChainDirectory.acquire_writer_lock` or, without ever creating the lock file,
+    :meth:`ChainDirectory.acquire_existing_writer_lock`. It excludes other cooperating RIG
     Sentinel writers; it does not stop processes that ignore it, same-account processes or root. Use it as
     a context manager. ``release`` is idempotent. ``verify_held`` must be called before every protected
     operation (C3 contract); on any failure the lock becomes INVALID, its descriptors are closed and it can
@@ -1649,10 +1652,13 @@ class WriterLock(_Guarded):
         _HELD_LOCKS.pop(id(self), None)
         self._close_fds()
 
-    def _acquire(self) -> tuple[StorageErrorCode, str] | None:
+    def _acquire(self, *, create: bool = True) -> tuple[StorageErrorCode, str] | None:
         dfd: int = self._dfd  # type: ignore[assignment]
         uid = os.geteuid()  # type: ignore[attr-defined]
-        fd, problem = _posix_open_lock_file(dfd)
+        if create:
+            fd, problem = _posix_open_lock_file(dfd)
+        else:
+            fd, problem = _posix_open_lock_file(dfd, create=False)
         if problem is not None:
             return problem
         self._fd = fd
@@ -1733,6 +1739,15 @@ class _AuditBase(_Guarded):
         self._path = _path
         self._identities = _identities
         self._closed = False
+
+    @property
+    def platform_kind(self) -> str:
+        """The platform fixed when this directory was opened: ``"posix"`` or ``"nt"`` (read-only).
+
+        The value never changes and stays readable after :meth:`close`. Reading it opens nothing, performs
+        no I/O and has no side effect. It names the platform only; it is not a capability check.
+        """
+        return self._kind
 
     def _require_open(self) -> None:
         if not self._closed:
@@ -1900,6 +1915,28 @@ class ChainDirectory(_AuditBase):
             lock._end(LockState.INVALID)
             raise _fail(*problem)
         return lock
+
+    def acquire_existing_writer_lock(self) -> WriterLock:
+        """Take this chain's writer lock only if its lock file already exists (L2, N9 C1). POSIX only.
+
+        Same checks, single attempt and cleanup as :meth:`acquire_writer_lock`, but the lock file is never
+        created: if it is absent this raises ``LOCK_INVALID`` ``"lock:absent"`` and changes nothing on disk.
+        Contention raises ``LOCKED``. The returned lock is HELD.
+        """
+        self._require_posix_write()
+        lock_platform = _lock_capable()
+        if not lock_platform:
+            raise _fail(StorageErrorCode.UNSUPPORTED_PLATFORM, "lock:platform")
+        existing = WriterLock(_dfd=self._dup_dir())
+        try:
+            refusal = existing._acquire(create=False)
+        except BaseException:
+            existing._end(LockState.INVALID)  # M-2, as in acquire_writer_lock
+            raise
+        if refusal is not None:
+            existing._end(LockState.INVALID)
+            raise _fail(*refusal)
+        return existing
 
     def create_exclusive(self, name: object, *, max_size: object) -> SafeAppendFile:
         """Create a new segment (``O_EXCL``, mode 0o600, never overwrites) and return its append handle."""

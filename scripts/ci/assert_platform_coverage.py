@@ -167,11 +167,45 @@ PROFILES = {  # C2-B lists unchanged (17, 12, 11); C2-C adds 3, 42, 40; C2-D add
     "macos": _qualify(MODULE, POSIX) + _qualify(C2C_MODULE, C2C_POSIX) + _qualify(C2D_MODULE, C2D_POSIX + C2D_MACOS),
 }
 
+# CC-C2 (L2 acquire_existing_writer_lock, K-b1 platform_kind; tests/test_audit_c2_l2_platform_kind.py). Additive:
+# every list above is unchanged; this adds 2 (windows-ntfs), 19 (linux) and 18 (macos) required tests.
+C2L2_MODULE = "tests.test_audit_c2_l2_platform_kind"
+C2L2_NTFS = [
+    "test_ntfs_existing_writer_lock_is_refused_before_any_io",
+    "test_ntfs_platform_kind_is_nt_and_survives_close",
+]
+C2L2_POSIX = [
+    "test_tl1_posix_absent_lock_file_is_refused_and_nothing_changes",
+    "test_tl2_posix_mutual_exclusion_with_the_real_c3_writer",
+    "test_tl3_posix_lock_file_removed_or_replaced_at_flock_is_detected_and_never_recreated[unlinked]",
+    "test_tl3_posix_lock_file_removed_or_replaced_at_flock_is_detected_and_never_recreated[replaced]",
+    "test_tl4_posix_lock_file_attacks_are_refused_with_zero_writes[symlink]",
+    "test_tl4_posix_lock_file_attacks_are_refused_with_zero_writes[hardlink]",
+    "test_tl4_posix_lock_file_attacks_are_refused_with_zero_writes[fifo]",
+    "test_tl4_posix_lock_file_attacks_are_refused_with_zero_writes[directory]",
+    "test_tl4_posix_lock_file_attacks_are_refused_with_zero_writes[mode]",
+    "test_tl4_posix_lock_file_attacks_are_refused_with_zero_writes[nonempty]",
+    "test_tl5_posix_fork_while_an_l2_lock_is_held",
+    "test_tl7_posix_directory_entries_are_identical_after_every_refusal",
+    "test_tl8_posix_interrupted_flock_and_base_exception",
+    "test_tl10_posix_stress_interleaving_with_the_default_writer_path",
+    "test_tl12_posix_parity_of_both_entry_points[acquire_writer_lock]",
+    "test_tl12_posix_parity_of_both_entry_points[acquire_existing_writer_lock]",
+    "test_tl13_posix_unsupported_flock_is_refused_with_zero_writes",
+    "test_tl14_tk_posix_closed_chain_and_platform_kind",
+]
+C2L2_LINUX = [
+    "test_tl9_linux_no_descriptor_leak",
+]
+PROFILES["windows-ntfs"] = PROFILES["windows-ntfs"] + _qualify(C2L2_MODULE, C2L2_NTFS)
+PROFILES["linux"] = PROFILES["linux"] + _qualify(C2L2_MODULE, C2L2_POSIX + C2L2_LINUX)
+PROFILES["macos"] = PROFILES["macos"] + _qualify(C2L2_MODULE, C2L2_POSIX)
+
 
 def outcomes(path):
     results = {}
     for case in ET.parse(path).getroot().iter("testcase"):
-        if case.get("classname") not in (MODULE, C2C_MODULE, C2D_MODULE):
+        if case.get("classname") not in (MODULE, C2C_MODULE, C2D_MODULE, C2L2_MODULE):
             continue
         if case.find("skipped") is not None:
             state = "skipped"
