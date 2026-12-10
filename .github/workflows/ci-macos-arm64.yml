@@ -163,3 +163,55 @@ jobs:
         shell: bash
         run: |
           python scripts/ci/c2d_platform_mutants.py --profile posix
+
+  # CC-C2 (I-10): L2 / K-b1 mutants (M-L2-1..9, M-KB-1..4) on Apple Silicon, independent runner (D-CC2-5).
+  # Additive: the jobs above are unchanged. Non-editable install, so the runner's mutated copy of src/ is the
+  # code under test; an unsupported environment exits 2 and fails the step.
+  c2-l2-kb1-platform-mutants:
+    name: C2 L2/K-b1 portable posix mutants / ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+        python:
+          - "3.11"
+          - "3.12"
+          - "3.13"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Require a native arm64 runner and interpreter
+        shell: bash
+        run: |
+          uname -a
+          test "$(uname -m)" = "arm64"
+          python -c "import platform, sys; m = platform.machine(); print('interpreter machine:', m); sys.exit(0 if m == 'arm64' else 1)"
+
+      - name: Install RIG Sentinel (non-editable) and development dependencies
+        shell: bash
+        run: |
+          python -m pip install ".[dev]"
+
+      - name: Run the L2/K-b1 portable mutants (every mutant must be caught)
+        shell: bash
+        run: |
+          python scripts/ci/c2_l2_kb1_platform_mutants.py --profile portable
+
+      - name: Run the L2/K-b1 POSIX mutants (every mutant must be caught)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python scripts/ci/c2_l2_kb1_platform_mutants.py --profile posix
