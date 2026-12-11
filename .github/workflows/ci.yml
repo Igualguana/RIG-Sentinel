@@ -411,3 +411,60 @@ jobs:
         shell: pwsh
         run: |
           python scripts/ci/remove_ntfs_test_dir.py
+
+  # CC-C2 (I-10): independent runner for the L2 (acquire_existing_writer_lock) and K-b1 (platform_kind)
+  # mutants M-L2-1..9 and M-KB-1..4 (D-CC2-5). Additive: every job above, including the approved C2-C and
+  # C2-D runners, is unchanged. The control run must pass every killing test (a skip is not a pass); every
+  # mutant must be caught by its own killing tests; an unsupported environment exits 2, which fails the step
+  # (bash runs with -e), so it can never be reported as success.
+  c2-l2-kb1-platform-mutants:
+    name: C2 L2/K-b1 ${{ matrix.profiles }} mutants / ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-15-intel
+          - windows-2025
+        python:
+          - "3.11"
+          - "3.12"
+          - "3.13"
+        include:
+          - os: ubuntu-24.04
+            profiles: portable posix
+          - os: macos-15-intel
+            profiles: portable posix
+          - os: windows-2025
+            profiles: portable
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install RIG Sentinel (non-editable) and development dependencies
+        shell: bash
+        run: |
+          python -m pip install ".[dev]"
+
+      - name: Run the L2/K-b1 portable mutants (every mutant must be caught)
+        if: contains(matrix.profiles, 'portable')
+        shell: bash
+        run: |
+          python scripts/ci/c2_l2_kb1_platform_mutants.py --profile portable
+
+      - name: Run the L2/K-b1 POSIX mutants (every mutant must be caught)
+        if: ${{ !cancelled() && contains(matrix.profiles, 'posix') }}
+        shell: bash
+        run: |
+          python scripts/ci/c2_l2_kb1_platform_mutants.py --profile posix
