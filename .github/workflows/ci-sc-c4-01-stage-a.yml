@@ -6,17 +6,11 @@ name: RIG Sentinel SC-C4-01 Stage A (Linux, macOS Intel)
 # A pull_request run is a capability PROBE only. The DS cases run only on a manual dispatch with mode=cases.
 # A missing capability, a failed, skipped, cancelled or timed-out case never passes. This workflow is NOT a
 # required check; branch protection and every existing workflow are unchanged. macOS arm64 has its own workflow.
+# EX-A5L-T2 (temporary branch only, never merged): A-5 on Linux; cases on push to this branch; Linux matrix only.
 
 on:
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: "probe = capability probe only; cases = DS-1, DS-2, DS-6"
-        type: choice
-        options: [probe, cases]
-        default: probe
+  push:
+    branches: [genesis/tmp-a5-linux-t2]
 
 permissions:
   contents: read
@@ -28,7 +22,7 @@ concurrency:
 env:
   PYTHONDONTWRITEBYTECODE: "1"
   PYTHONUTF8: "1"
-  DS_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'probe' }}
+  DS_MODE: cases
   SAFEPATH_BLOB: b7e6c145e15f2de0240353d87d029f063a257b75
 
 jobs:
@@ -45,9 +39,6 @@ jobs:
           - { os: ubuntu-24.04, python: "3.12" }
           - { os: ubuntu-24.04, python: "3.13" }
           - { os: ubuntu-26.04, python: "3.13" }
-          - { os: macos-15-intel, python: "3.11" }
-          - { os: macos-15-intel, python: "3.12" }
-          - { os: macos-15-intel, python: "3.13" }
 
     defaults:
       run:
