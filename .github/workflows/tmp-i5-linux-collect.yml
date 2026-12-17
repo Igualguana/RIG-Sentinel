@@ -1,0 +1,104 @@
+name: TEMPORARY I-5 Linux collection check (SC-C4-01 Stage A, EX-I5-L)
+
+# PROPOSAL ONLY (not in the repository). Lives only on the temporary branch genesis/tmp-i5-linux-collect-r4-1, which is
+# never merged and is deleted after the evidence is sealed. Runs "python -m pytest --collect-only -q" on commit
+# 74abacb and on 74abacb plus the 11 audited files W-1 ... W-11, in the same job and environment, using the sealed
+# script i5_linux_collect.sh. It runs no test, no probe and no DS case; it creates no account and uses no secret.
+
+on:
+  push:
+    branches: [genesis/tmp-i5-linux-collect-r4-1]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tmp-i5-linux-collect-r4-1
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  BASE: 74abacbe12eb04e5bfa896e2802d884f37e87645
+  SCRIPT_SHA256: 30fbac0fec9334499b0b65e341cc21c3cd57ba504440b23e268a79330393bfe5
+
+jobs:
+  i5-linux:
+    name: I-5 Linux / ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: "3.11" }
+          - { os: ubuntu-24.04, python: "3.12" }
+          - { os: ubuntu-24.04, python: "3.13" }
+          - { os: ubuntu-26.04, python: "3.13" }
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out the pushed commit (full history, no credentials kept)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6 (v6.1.0)
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (v6.3.0)
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: STOP unless the pushed commit is exactly 74abacb + 11 audited files + this temporary check
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$BASE" || { echo "STOP: parent is not 74abacb"; exit 1; }
+          git diff --name-only "$BASE" HEAD | sort > /tmp/changed.txt
+          cat > /tmp/inventory.sha256 <<'INV'
+          95502401285b1001d681a018e031024b51d906fb87bb14cdcb87ab4b6c495060  scripts/native_ds/README.md
+          15a8813ababf273ac06ff4c2209d374b7186ae767261757a2e5645706bd29427  scripts/native_ds/ds_common.py
+          0f0580c2f0d5024a2c094b911886ce22cdbbdad4e52315bef1050e2c0c988ace  scripts/native_ds/ds_isolation_check.py
+          a6845203eb3445c8e2691c5f733e11d2118356d2f07e8d8d05ef976b1de012e7  scripts/native_ds/ds_probe.py
+          6e7bb3d0b3d6f184af515f1eb8a6b4150f39c161d7c9db0b6151f16f5a823ae7  scripts/native_ds/ds_setup.py
+          98ef30d76a557e492cdaedd3674ce642d5ba5f97993231558441fc48ab33e8e4  scripts/native_ds/ds1_cases.py
+          2c9811c9495f00cd281ad5efd7e2f8e3f15984be32aacf3c700e9df54321a95b  scripts/native_ds/ds2_cases.py
+          a2137e7d23cc0ab8cf8ce778ef4fbb8dd3386341ec4de61657a05b603a17f269  scripts/native_ds/ds6_cases.py
+          7a9774e33e18a558fc9fdf76127523e5a7523e9b10066eb9203e6f7c9c11bf02  scripts/native_ds/ds_report.py
+          9622f14e191ae84c0d6c9bf069759dc126a5a1a78555d21a17983fa70496e14b  .github/workflows/ci-sc-c4-01-stage-a.yml
+          eaad1196c9632f9bda65d48117fc14c3ab3c80798f85276517cf30039378e5a4  .github/workflows/ci-sc-c4-01-stage-a-macos-arm64.yml
+          INV
+          sed -i 's/^ *//' /tmp/inventory.sha256
+          { cut -c67- /tmp/inventory.sha256; echo ".github/tmp-i5/i5_linux_collect.sh"; echo ".github/workflows/tmp-i5-linux-collect.yml"; } | sort > /tmp/expected.txt
+          diff -u /tmp/expected.txt /tmp/changed.txt || { echo "STOP: the commit changes other paths"; exit 1; }
+          sha256sum -c /tmp/inventory.sha256
+          echo "$SCRIPT_SHA256  .github/tmp-i5/i5_linux_collect.sh" | sha256sum -c
+
+      - name: Build the bundle of the 11 files from the pushed commit
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/bundle"; mkdir -p "$B/files"
+          cp /tmp/inventory.sha256 "$B/R1_inventory.sha256"
+          while read -r hash path; do mkdir -p "$B/files/$(dirname "$path")"; git show "HEAD:$path" > "$B/files/$path"; done < "$B/R1_inventory.sha256"
+          (cd "$B/files" && sha256sum -c ../R1_inventory.sha256)
+
+      - name: Prepare a clean base tree at 74abacb and install the declared dependencies only
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          cd "$RUNNER_TEMP/base"
+          python -m pip install -e ".[dev]"
+
+      - name: I-5 Linux (collection only, sealed script)
+        run: bash .github/tmp-i5/i5_linux_collect.sh "$RUNNER_TEMP/base" "$RUNNER_TEMP/bundle" "$RUNNER_TEMP/i5-evidence"
+
+      - name: Upload evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6 (v6.0.0)
+        with:
+          name: i5-linux-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/i5-evidence
+          if-no-files-found: error
+          retention-days: 30
