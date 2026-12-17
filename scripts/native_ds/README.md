@@ -21,14 +21,21 @@ administrator rights:
 - `rsds_svc`, the service UID;
 - `rsds_other`, the second UID.
 
-They also create, change and remove directories under `/opt/rig_ds` (Linux) or `/private/var/rig_ds` (macOS), and
-on macOS they attach a disk image. **Do not run them on a workstation.** Evidence is accepted only from native
+They also create, change and remove directories under `/rig_sentinel_ds/rig_ds` (Linux) or `/private/var/rig_ds`
+(macOS), and on macOS they attach a disk image. **Do not run them on a workstation.** Evidence is accepted only from native
 Linux and macOS runs (N-6). Windows, mocks and simulated filesystems never count.
 
 ## Staged copy (R2)
 
 The test accounts never run code from the runner workspace. Setup and the probe copy `ds_common.py` to
 `<base>/harness/` (root-owned, mode 0755 / 0644) and every `act` runs from there, with `/` as working directory.
+
+## Base directory (R3)
+
+Nothing is created, removed or changed until every ancestor has been checked with `lstat` (a real directory, owned
+by root, not group- or world-writable; no link followed). The Linux runner images ship `/opt` as mode 0777, so the
+Linux base is `/rig_sentinel_ds/rig_ds`; its parent is created by the harness and removed again at the end.
+A failed check is STOP 4 and leaves the filesystem as it was.
 
 ## Files
 

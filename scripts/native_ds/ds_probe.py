@@ -36,21 +36,21 @@ def probe(repo: str, evidence: str, base: str) -> dict:
     if not caps["root_through_sudo"]:
         missing.append("root through sudo -n")
         return {"capabilities": caps, "missing": missing, "log": log}
-    created_base = False
+    base_created: dict = {}  # R3.1 (F-RVSA4-01): never reused for any other result
     image = os.path.join(base, "probe.dmg")
     mount_point = os.path.join(base, "probe_mnt")
     try:
-        # R2 (P-1): the base exists and the harness is staged under it BEFORE any account runs anything
-        if not os.path.isdir(base):
-            os.makedirs(base, 0o755)
-            created_base = True
-        os.chown(base, 0, 0)
-        os.chmod(base, 0o755)
-        pre = [c.path_record(p) for p in c.ancestors(base)]
-        if os.path.realpath(base) != base or any(r["uid"] != 0 or int(r["mode"], 8) & 0o022 for r in pre):
-            caps["base_ancestors"] = pre
-            missing.append("base or its ancestors unsafe: nothing is staged and no account is created")
+        # R3 (F-RVSA3-01): every ancestor is checked BEFORE the base is created or changed; a refusal creates,
+        # removes and changes nothing. R2 (P-1): the harness is staged under the base BEFORE any account runs.
+        try:
+            prepared = c.prepare_base(base, fresh=False)
+        except c.BaseUnsafe as stop:
+            caps["base_preflight"] = stop.records
+            missing.append("base or its ancestors unsafe: " + stop.reason +
+                           "; nothing is created, staged or changed and no account is created")
             return {"capabilities": caps, "missing": missing, "log": log}
+        caps["base_prepare"] = prepared
+        base_created = prepared["created"]
         caps["staged_harness"] = c.stage_harness(base)
         try:
             assess = c.ancestors(base) + [os.path.join(base, "harness"), caps["staged_harness"]]
@@ -122,26 +122,46 @@ def probe(repo: str, evidence: str, base: str) -> dict:
     finally:
         # F-RVSA2-04: detach the probe image even after an exception, before anything is deleted; a failure to
         # clean up stays visible as a missing capability (never hidden by ignore_errors).
-        cleanup: dict = {}
-        if c.system() == "macos" and os.path.ismount(mount_point):
-            cleanup["detach"] = c.run(["hdiutil", "detach", "-force", mount_point])
-            if os.path.ismount(mount_point):
-                missing.append("cleanup: probe image still attached at " + mount_point)
-        if os.path.exists(image):
-            os.unlink(image)
-        c.delete_accounts(log)
-        for path in (mount_point, os.path.join(base, "probe"), os.path.join(base, "src"), os.path.join(base, "harness")):
-            if not os.path.ismount(path):
-                shutil.rmtree(path, ignore_errors=True)
-        if created_base and not os.path.ismount(mount_point):
-            shutil.rmtree(base, ignore_errors=True)
-        left = [p for p in (mount_point, image, os.path.join(base, "probe"), os.path.join(base, "src"),
-                            os.path.join(base, "harness")) if os.path.lexists(p)]
-        if left:
-            missing.append("cleanup: not removed: " + ", ".join(left))
-        cleanup["left"] = left
-        caps["cleanup"] = cleanup
+        caps["cleanup"] = _cleanup(base, mount_point, image, base_created, "base_prepare" in caps, missing, log)
     return {"capabilities": caps, "missing": missing, "log": log}
+
+
+def _cleanup(base: str, mount_point: str, image: str, base_created: dict, prepared: bool, missing: list,
+             log: list) -> dict:
+    """Same order as R2 (detach, image, accounts, directories); R3 adds the guard and the created parent."""
+    cleanup: dict = {"left": []}
+    if not prepared:
+        c.delete_accounts(log)
+        # R3: the base was never checked as safe, so nothing below it is touched (a link is never followed)
+        cleanup["skipped"] = "base not prepared; no path below it was created or removed"
+        return cleanup
+    if c.system() == "macos" and os.path.ismount(mount_point):
+        cleanup["detach"] = c.run(["hdiutil", "detach", "-force", mount_point])
+        if os.path.ismount(mount_point):
+            missing.append("cleanup: probe image still attached at " + mount_point)
+    if os.path.exists(image):
+        os.unlink(image)
+    c.delete_accounts(log)
+    for path in (mount_point, os.path.join(base, "probe"), os.path.join(base, "src"), os.path.join(base, "harness")):
+        if not os.path.ismount(path):
+            shutil.rmtree(path, ignore_errors=True)
+    if base_created.get("base") and not os.path.ismount(mount_point):
+        shutil.rmtree(base, ignore_errors=True)
+    if base_created.get("parent") and not os.path.lexists(base):
+        try:
+            os.rmdir(os.path.dirname(base))
+        except OSError:
+            pass  # reported through "left" below
+    left = [p for p in (mount_point, image, os.path.join(base, "probe"), os.path.join(base, "src"),
+                        os.path.join(base, "harness")) if os.path.lexists(p)]
+    if base_created.get("base") and os.path.lexists(base):
+        left.append(base)
+    if base_created.get("parent") and os.path.lexists(os.path.dirname(base)):
+        left.append(os.path.dirname(base))
+    if left:
+        missing.append("cleanup: not removed: " + ", ".join(left))
+    cleanup["left"] = left
+    return cleanup
 
 
 def main() -> int:

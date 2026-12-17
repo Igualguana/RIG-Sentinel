@@ -5,7 +5,11 @@ or world-writable, canonical, traversable), creates the two non-administrator ac
 root-owned readable place, and records owner, mode, ACL, filesystem type, mount options and real ownership (V-3,
 plus V-4 on Linux and V-1 on macOS) for the base and **every ancestor** (RV-SA1 F-RVSA1-04).
 
-``teardown`` removes the accounts, detaches any harness disk image and deletes the base directory.
+``teardown`` removes the accounts, detaches any harness disk image and deletes the base directory (only if it is a
+real, root-owned directory) and, on Linux, the empty harness parent.
+
+R3: nothing is created, removed or changed before every ancestor has been checked (F-RVSA3-01); see
+``ds_common.preflight_base`` and ``ds_common.prepare_base``.
 
     sudo -n "$(command -v python)" scripts/native_ds/ds_setup.py setup --repo "$PWD" --evidence <dir>
     sudo -n "$(command -v python)" scripts/native_ds/ds_setup.py teardown --evidence <dir>
@@ -29,11 +33,7 @@ def setup(repo: str, evidence: str, base: str) -> dict:
         raise c.Stop(2, "Stage A evidence is native Linux or macOS only (N-6)")
     log: list = []
     record: dict = {"environment": c.environment_record(), "git": c.git_record(repo), "base": base}
-    if os.path.lexists(base):
-        shutil.rmtree(base)
-    os.makedirs(base, 0o755)
-    os.chown(base, 0, 0)
-    os.chmod(base, 0o755)
+    record["base_prepare"] = c.prepare_base(base, fresh=True)  # R3: check first; STOP 4 changes nothing
     if os.path.realpath(base) != base:
         raise c.Stop(4, "the base path is not canonical")
     record["ancestors"] = [c.path_record(p) for p in c.ancestors(base)]
@@ -71,11 +71,13 @@ def teardown(base: str) -> dict:
         if c.system() == "macos" and os.path.isdir(mount_point):
             log.append(c.run(["hdiutil", "detach", "-force", mount_point]))
     c.delete_accounts(log)
-    shutil.rmtree(base, ignore_errors=True)
+    removal = c.remove_base(base)  # R3: lstat first; a link or an unsafe directory is refused, never followed
     still_mounted = [m for m in (os.path.join(base, "vo_mnt"),) if os.path.ismount(m)]
     # cleanup failures stay visible (F-RVSA2-04 extended to teardown): never reported as DONE
-    return {"log": log, "removed": not os.path.lexists(base), "still_mounted": still_mounted,
-            "complete": not os.path.lexists(base) and not still_mounted}
+    complete = not os.path.lexists(base) and not still_mounted and not removal.get("refused") and \
+        not removal.get("parent_left")
+    return {"log": log, "removal": removal, "removed": not os.path.lexists(base), "still_mounted": still_mounted,
+            "complete": complete}
 
 
 def main() -> int:
@@ -95,6 +97,8 @@ def main() -> int:
             result["result"] = "DONE" if result["complete"] else "INCOMPLETE"
     except c.Stop as stop:
         result = {"result": "STOP", "stop": str(stop)}
+        if isinstance(stop, c.BaseUnsafe):
+            result["base_preflight"] = stop.records  # R3: what was checked; nothing was changed
     except Exception:
         result = {"result": "ERROR", "error": traceback.format_exc()[-2000:]}
     c.write_json(args.evidence, args.action + ".json", result)

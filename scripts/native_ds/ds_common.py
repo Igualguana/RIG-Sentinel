@@ -69,12 +69,16 @@ def system() -> str:
     return {"Linux": "linux", "Darwin": "macos"}.get(name, name.lower())
 
 
-def default_base() -> str:
-    """A canonical base path whose ancestors are root-owned and not group- or world-writable."""
-    return "/private/var/rig_ds" if system() == "macos" else "/opt/rig_ds"
-
-
 BASE_NAME = "rig_ds"
+# R3 (A4R2-L1): the Linux runner images ship /opt as mode 0777, so /opt/rig_ds can never be a valid base. On Linux
+# the base lives in a parent directory owned by the harness, directly below '/'. Its only ancestor is '/', and
+# that is checked at run time like every other ancestor; nothing is assumed safe because of its name.
+LINUX_PARENT = "/rig_sentinel_ds"
+
+
+def default_base() -> str:
+    """The base path; preflight_base() decides at run time whether it may be used."""
+    return "/private/var/rig_ds" if system() == "macos" else LINUX_PARENT + "/" + BASE_NAME
 
 
 def validate_base(base: str) -> str:
@@ -88,6 +92,199 @@ def validate_base(base: str) -> str:
     if len(parts) < 2 or parts[-1] != BASE_NAME:
         raise Stop(4, f"--base must be at least two levels deep and end in '/{BASE_NAME}'")
     return base
+
+
+class BaseUnsafe(Stop):
+    """STOP 4 raised by preflight_base()/prepare_base(); carries the lstat records that were taken."""
+
+    def __init__(self, reason: str, records: list[dict]) -> None:
+        super().__init__(4, reason)
+        self.records = records
+
+
+def _lstat_record(path: str) -> dict:
+    """lstat only (a link is never followed). 'absent' when nothing exists at ``path``; 'error' (always unsafe)
+    when it cannot be checked, e.g. a component above it is not a directory (R3.1, F-RVSA4-03)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return {"path": path, "state": "absent"}
+    except OSError as error:
+        return {"path": path, "state": "error", "error": errno_mod.errorcode.get(error.errno, str(error.errno))}
+    kind = "dir" if stat.S_ISDIR(st.st_mode) else "link" if stat.S_ISLNK(st.st_mode) else "other"
+    return {"path": path, "state": "present", "type": kind, "uid": st.st_uid, "gid": st.st_gid,
+            "mode": oct(stat.S_IMODE(st.st_mode)), "st_dev": st.st_dev, "st_ino": st.st_ino}
+
+
+def _unsafe_reason(record: dict) -> str | None:
+    if record["state"] == "absent":
+        return None
+    if record["state"] == "error":
+        return record["path"] + " cannot be checked (" + record["error"] + ")"
+    if record["type"] != "dir":
+        return record["path"] + " is a " + record["type"] + ", not a real directory"
+    if record["uid"] != 0:
+        return record["path"] + " is not owned by root (uid " + str(record["uid"]) + ")"
+    if int(record["mode"], 8) & 0o022:
+        return record["path"] + " is group- or world-writable (" + record["mode"] + ")"
+    return None
+
+
+def preflight_base(base: str) -> dict:
+    """R3 (F-RVSA3-01): decide whether ``base`` may be used BEFORE anything is created, removed or changed.
+
+    Reads only (lstat; no link is followed). Every path from '/' down to the base's grandparent must exist and be
+    a real, root-owned directory that is not group- or world-writable, and the grandparent must be canonical. The
+    parent may be absent (it is then created by prepare_base()); if present it must pass the same rule. The base
+    may be absent; if present it must pass the same rule (a link or an unsafe directory is refused, never
+    removed). Raises BaseUnsafe (STOP 4) on the first failure; returns the records otherwise."""
+    try:
+        validate_base(base)
+    except Stop as stop:
+        raise BaseUnsafe(stop.reason, [])
+    parent = posixpath.dirname(base)
+    grandparent = posixpath.dirname(parent)
+    records: list[dict] = []
+    for path in ancestors(grandparent):  # R3.1 (F-RVSA4-03): top-down; stop at the first bad ancestor
+        record = _lstat_record(path)
+        records.append(record)
+        if record["state"] == "absent":
+            raise BaseUnsafe("ancestor " + record["path"] + " does not exist", records)
+        reason = _unsafe_reason(record)
+        if reason:
+            raise BaseUnsafe("unsafe ancestor: " + reason, records)
+    if os.path.realpath(grandparent) != grandparent:
+        raise BaseUnsafe(grandparent + " is not canonical", records)
+    parent_record = _lstat_record(parent)
+    records.append(parent_record)
+    reason = _unsafe_reason(parent_record)
+    if reason:
+        raise BaseUnsafe("unsafe parent: " + reason, records)
+    base_record = _lstat_record(base)
+    if parent_record["state"] == "absent" and base_record["state"] != "absent":
+        raise BaseUnsafe("base present while its parent is absent", records + [base_record])
+    records.append(base_record)
+    reason = _unsafe_reason(base_record)
+    if reason:
+        raise BaseUnsafe("unsafe existing base: " + reason, records)
+    return {"records": records, "parent_absent": parent_record["state"] == "absent",
+            "base_absent": base_record["state"] == "absent"}
+
+
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _same_dir(fd: int, record: dict) -> bool:
+    st = os.fstat(fd)
+    return stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == (record["st_dev"], record["st_ino"])
+
+
+def prepare_base(base: str, *, fresh: bool) -> dict:
+    """R3: create (or, with ``fresh``, re-create) the base only after preflight_base() has passed.
+
+    Directories are created with mkdir relative to a directory descriptor opened with O_NOFOLLOW, and owner and
+    mode are set through that descriptor (fchown/fchmod), so no path is resolved again between the check and the
+    change. An existing base is removed only after it passed the checks, with shutil.rmtree (which must resist
+    link attacks on this platform). On any failure, what this call created is removed again (rollback) and
+    BaseUnsafe (STOP 4) is raised. The checks run once more at the end."""
+    pre = preflight_base(base)
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise BaseUnsafe("shutil.rmtree does not resist link attacks on this platform", pre["records"])
+    parent = posixpath.dirname(base)
+    created = {"parent": False, "base": False, "removed_existing_base": False}
+    by_path = {r["path"]: r for r in pre["records"]}
+    gp_fd = None
+    try:
+        gp_fd = os.open(posixpath.dirname(parent), _DIR_FLAGS)  # R3.1 (F-RVSA4-02): a failure here is STOP 4
+        if not _same_dir(gp_fd, by_path[posixpath.dirname(parent)]):
+            raise BaseUnsafe("grandparent changed after the check", pre["records"])
+        if pre["parent_absent"]:
+            os.mkdir(posixpath.basename(parent), 0o700, dir_fd=gp_fd)  # EEXIST if it appeared meanwhile
+            created["parent"] = True
+        p_fd = os.open(posixpath.basename(parent), _DIR_FLAGS, dir_fd=gp_fd)
+        try:
+            if created["parent"]:
+                os.fchown(p_fd, 0, 0)
+                os.fchmod(p_fd, 0o755)
+            elif not _same_dir(p_fd, by_path[parent]):
+                raise BaseUnsafe("parent changed after the check", pre["records"])
+            if not pre["base_absent"] and fresh:
+                shutil.rmtree(BASE_NAME, dir_fd=p_fd)
+                created["removed_existing_base"] = True
+            if pre["base_absent"] or fresh:
+                os.mkdir(BASE_NAME, 0o700, dir_fd=p_fd)
+                created["base"] = True
+            b_fd = os.open(BASE_NAME, _DIR_FLAGS, dir_fd=p_fd)
+            try:
+                if created["base"]:
+                    os.fchown(b_fd, 0, 0)
+                    os.fchmod(b_fd, 0o755)
+                elif not _same_dir(b_fd, by_path[base]):
+                    raise BaseUnsafe("base changed after the check", pre["records"])
+            finally:
+                os.close(b_fd)
+        finally:
+            os.close(p_fd)
+    except (OSError, Stop) as error:
+        rollback = _rollback_base(base, created)
+        if isinstance(error, BaseUnsafe):
+            error.records = error.records + [{"rollback": rollback}]
+            raise
+        raise BaseUnsafe("could not prepare the base: " + type(error).__name__ + ": " + str(error),
+                         pre["records"] + [{"rollback": rollback}])
+    finally:
+        if gp_fd is not None:
+            os.close(gp_fd)
+    try:
+        post = preflight_base(base)  # R3.1 (F-RVSA4-02): a failure of the final check also rolls back
+    except BaseUnsafe as error:
+        error.records = error.records + [{"rollback": _rollback_base(base, created)}]
+        raise
+    if post["parent_absent"] or post["base_absent"] or os.path.realpath(base) != base:
+        rollback = _rollback_base(base, created)
+        raise BaseUnsafe("base not in place after preparation", post["records"] + [{"rollback": rollback}])
+    return {"pre": pre["records"], "post": post["records"], "created": created}
+
+
+def _rollback_base(base: str, created: dict) -> dict:
+    """Remove only what prepare_base() created; a failure stays visible."""
+    done = {}
+    parent = posixpath.dirname(base)
+    if created.get("base") and os.path.lexists(base) and not os.path.islink(base):
+        shutil.rmtree(base, ignore_errors=True)
+        done["base_removed"] = not os.path.lexists(base)
+    if created.get("parent") and os.path.lexists(parent) and not os.path.islink(parent):
+        try:
+            os.rmdir(parent)
+        except OSError as error:
+            done["parent_error"] = str(error)
+        done["parent_removed"] = not os.path.lexists(parent)
+    return done
+
+
+def remove_base(base: str) -> dict:
+    """Teardown (R3): remove the base only if it is a real, root-owned directory (lstat), then remove the Linux
+    harness parent if it is empty. Never follows a link; anything left stays visible."""
+    validate_base(base)
+    record = _lstat_record(base)
+    out = {"base": record}
+    if record["state"] == "present":
+        reason = _unsafe_reason(record)
+        if reason:
+            out["refused"] = reason
+            return out
+        shutil.rmtree(base, ignore_errors=True)
+    parent = posixpath.dirname(base)
+    if parent == LINUX_PARENT:
+        parent_record = _lstat_record(parent)
+        if parent_record["state"] == "present" and not _unsafe_reason(parent_record):
+            try:
+                os.rmdir(parent)
+            except OSError as error:
+                out["parent_error"] = str(error)
+        out["parent_left"] = os.path.lexists(parent)
+    out["base_left"] = os.path.lexists(base)
+    return out
 
 
 def now() -> str:
