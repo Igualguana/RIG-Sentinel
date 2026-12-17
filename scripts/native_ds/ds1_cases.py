@@ -236,6 +236,7 @@ def main() -> int:
         c.require_root()
         c.validate_base(base)  # F-RVSA2-13
         validated = True
+        c.use_staged_harness(base)  # R2 (P-1): run the accounts from the copy staged by setup
         src = os.path.join(base, "src")
         if not os.path.isdir(src):
             raise c.Stop(1, "setup has not run")

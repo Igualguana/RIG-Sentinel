@@ -42,7 +42,9 @@ def setup(repo: str, evidence: str, base: str) -> dict:
         raise c.Stop(4, "base ancestors not root-owned or group/world-writable: " + ", ".join(bad))
     if c.traversal_problems(os.path.join(base, "x")):
         raise c.Stop(1, "the second UID could not traverse the base path; DS results would be invalid")
-    record["accounts"] = c.create_accounts(log)
+    record["staged_harness"] = c.stage_harness(base)  # R2 (P-1): before any account runs anything
+    record["accounts"] = c.create_accounts(log, c.ancestors(base) + [os.path.join(base, "harness"),
+                                                          record["staged_harness"]])
     record["src"] = c.copy_source(repo, base)
     vdir = os.path.join(base, "v3")
     c.make_dir(vdir, c.OTHER, 0o711)

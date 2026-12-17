@@ -25,6 +25,11 @@ They also create, change and remove directories under `/opt/rig_ds` (Linux) or `
 on macOS they attach a disk image. **Do not run them on a workstation.** Evidence is accepted only from native
 Linux and macOS runs (N-6). Windows, mocks and simulated filesystems never count.
 
+## Staged copy (R2)
+
+The test accounts never run code from the runner workspace. Setup and the probe copy `ds_common.py` to
+`<base>/harness/` (root-owned, mode 0755 / 0644) and every `act` runs from there, with `/` as working directory.
+
 ## Files
 
 | File | Role |

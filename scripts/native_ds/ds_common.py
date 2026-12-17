@@ -33,6 +33,9 @@ CHAIN = "chain-" + "0" * 31 + "1"
 CHAIN_EMPTY = "chain-" + "0" * 31 + "2"
 MEMBER = "seg-000001.jsonl"
 HARNESS_DIR = os.path.dirname(os.path.abspath(__file__))
+# R2 (P-1): the "act" entry point is run by the test accounts from a root-owned, world-readable copy staged under the
+# validated base, never from the runner workspace, whose home directory other accounts may not traverse.
+_ACT_SCRIPT: str | None = None
 EXPECTED_FILES = (
     "README.md",
     "ds_common.py",
@@ -98,10 +101,11 @@ def require_root() -> None:
 
 # --- commands ----------------------------------------------------------------------------------------------------
 
-def run(argv: list[str], *, check: bool = False, timeout: int = 120, env: dict | None = None) -> dict:
+def run(argv: list[str], *, check: bool = False, timeout: int = 120, env: dict | None = None,
+        cwd: str | None = None) -> dict:
     """Run a command without a shell; return a record with argv, return code and output."""
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
         record = {"argv": argv, "rc": proc.returncode, "stdout": proc.stdout[-20000:], "stderr": proc.stderr[-20000:]}
     except FileNotFoundError:
         record = {"argv": argv, "rc": 127, "stdout": "", "stderr": "command not found"}
@@ -112,19 +116,163 @@ def run(argv: list[str], *, check: bool = False, timeout: int = 120, env: dict |
     return record
 
 
+_REDACT = re.compile(
+    r"(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{16}|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----|"
+    r"(?i:(password|passwd|secret|token|api[_-]?key)\s*[=:]\s*\S+))", re.DOTALL)
+
+
+def redact(text: str, limit: int = 2000) -> str:
+    """G-1: bounded output with credential-like strings masked before anything is recorded."""
+    return _REDACT.sub("[REDACTED]", text or "")[-limit:]
+
+
 def as_account(account: str, op: str, *args: str, pythonpath: str = "") -> dict:
     """Run one ``act`` operation as ``account`` and return its JSON result (never raises for a refusal)."""
     argv = ["sudo", "-n", "-u", account, "env", "-i", "PYTHONDONTWRITEBYTECODE=1"]
     if pythonpath:
         argv.append("PYTHONPATH=" + pythonpath)
-    argv += [sys.executable, os.path.join(HARNESS_DIR, "ds_common.py"), "act", op, *args]
-    record = run(argv)
+    if _ACT_SCRIPT is None:
+        return {"op": op, "ok": False, "harness_error": True, "account": account,
+                "detail": "harness not staged (stage_harness / use_staged_harness not called)"}
+    argv += [sys.executable, _ACT_SCRIPT, "act", op, *args]
+    record = run(argv, cwd="/")  # R2: a neutral working directory every account can reach
     try:
         result = json.loads(record["stdout"].strip().splitlines()[-1])
     except (IndexError, ValueError):
-        result = {"op": op, "ok": False, "harness_error": True, "rc": record["rc"], "stderr": record["stderr"][-2000:]}
+        # R2 (G-1): keep everything needed to tell the causes apart. No secret is involved: the argv holds only
+        # paths and the operation; output is truncated.
+        result = {"op": op, "ok": False, "harness_error": True, "rc": record["rc"], "argv": record["argv"],
+                  "interpreter": sys.executable, "stdout": redact(record["stdout"]),
+                  "stderr": redact(record["stderr"])}
     result["account"] = account
     return result
+
+
+def stage_harness(base: str) -> str:
+    """R2 (P-1): copy ds_common.py to <base>/harness/ (root-owned 0755 / 0644) and use it for every account."""
+    global _ACT_SCRIPT
+    validate_base(base)
+    target_dir = os.path.join(base, "harness")
+    if os.path.lexists(target_dir):
+        shutil.rmtree(target_dir)
+    make_dir(target_dir, None, 0o755)
+    source = os.path.join(HARNESS_DIR, "ds_common.py")
+    target = os.path.join(target_dir, "ds_common.py")
+    shutil.copyfile(source, target, follow_symlinks=False)
+    os.chown(target, 0, 0)
+    os.chmod(target, 0o644)
+    if _sha256(source) != _sha256(target):
+        raise Stop(1, "staged harness copy differs from the checked-out file")
+    _ACT_SCRIPT = target
+    return target
+
+
+def use_staged_harness(base: str) -> str:
+    """R2: the case scripts use the copy staged by setup; refuse if it is missing, not root-owned or different."""
+    global _ACT_SCRIPT
+    target = os.path.join(validate_base(base), "harness", "ds_common.py")
+    try:
+        st = os.lstat(target)
+    except OSError:
+        raise Stop(1, "staged harness copy missing; run setup first")
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) & 0o022:
+        raise Stop(4, "staged harness copy is not a root-owned, non-writable regular file")
+    if _sha256(target) != _sha256(os.path.join(HARNESS_DIR, "ds_common.py")):
+        raise Stop(7, "staged harness copy differs from the checked-out file")
+    _ACT_SCRIPT = target
+    return target
+
+
+def _sha256(path: str) -> str:
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
+def access_diagnosis(account: str) -> dict:
+    """R2 (G-1): why can ``account`` not run the act entry point? Each check runs AS the account; the result is a
+    fixed category plus the raw records. It only reads; it changes no permission."""
+    interpreter = sys.executable
+    script = _ACT_SCRIPT or ""
+    checks = {"interpreter": interpreter, "script": script, "paths": []}
+    for path in sorted(set(ancestors(os.path.dirname(interpreter)) + (ancestors(os.path.dirname(script)) if script else []))):
+        try:
+            st = os.stat(path)
+            mode, uid, gid = oct(stat.S_IMODE(st.st_mode)), st.st_uid, st.st_gid
+        except OSError as error:
+            mode, uid, gid = "stat-failed:" + str(error.errno), None, None
+        traverse = run(["sudo", "-n", "-u", account, "test", "-x", path], cwd="/")["rc"] == 0
+        checks["paths"].append({"path": path, "mode": mode, "uid": uid, "gid": gid, "traversable_by_account": traverse})
+    sudo_probe = run(["sudo", "-n", "-u", account, "true"], cwd="/")
+    exec_ok = run(["sudo", "-n", "-u", account, "test", "-x", interpreter], cwd="/")["rc"] == 0
+    start = run(["sudo", "-n", "-u", account, "env", "-i", interpreter, "-I", "-c", "import os, sys, json"], cwd="/")
+    read_ok = bool(script) and run(["sudo", "-n", "-u", account, "test", "-r", script], cwd="/")["rc"] == 0
+    blocked = [p["path"] for p in checks["paths"] if not p["traversable_by_account"]]
+    if sudo_probe["rc"] != 0:
+        category = "SUDO_REFUSED"
+    elif blocked:
+        category = "PATH_NOT_TRAVERSABLE"
+    elif not exec_ok:
+        category = "INTERPRETER_NOT_EXECUTABLE"
+    elif start["rc"] != 0:
+        category = "INTERPRETER_START_FAILED"
+    elif not read_ok:
+        category = "SCRIPT_NOT_READABLE"
+    else:
+        category = "UNEXPLAINED"
+    for rec in (sudo_probe, start):
+        rec["stdout"], rec["stderr"] = redact(rec["stdout"]), redact(rec["stderr"])
+    checks.update({"category": category, "blocked_paths": blocked, "sudo_probe": sudo_probe,
+                   "interpreter_start": start, "interpreter_executable": exec_ok, "script_readable": read_ok})
+    return checks
+
+
+def shared_group_assessment(gids: list[int], paths: list[str]) -> list[dict]:
+    """N-3 phase 1: evidence about each shared group. It classifies NOTHING as safe: it records the group's
+    definition, whether any harness path is owned by the group with a group-write bit, and any ACL entry naming it.
+    'review_candidate' only means "no dangerous fact found here"; a founder decision is still required."""
+    out = []
+    named = group_record(gids)
+    acl = operator_acl_check(paths) if paths else []
+    for group in named:
+        gid, name = group["gid"], group["name"]
+        definition = {}
+        if system() == "macos" and name:
+            definition = run(["dscl", ".", "-read", "/Groups/" + name, "PrimaryGroupID", "GroupMembership",
+                              "NestedGroups", "RealName"])
+            definition["stdout"], definition["stderr"] = redact(definition["stdout"]), redact(definition["stderr"])
+        elif system() == "linux":
+            definition = run(["getent", "group", str(gid)])
+        writable = []
+        for path in paths:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if st.st_gid == gid and st.st_mode & 0o020:
+                writable.append(path)
+        acl_hits = [a for a in acl if a.get("identity") in (name, str(gid))]
+        privileged_name = (name or "") in ("admin", "wheel", "root", "sudo", "staff", "_developer", "everyone")
+        out.append({"gid": gid, "name": name, "definition": definition,
+                    "group_writable_harness_paths": writable, "acl_entries": acl_hits,
+                    "name_on_attention_list": privileged_name,
+                    "review_candidate": not writable and not acl_hits,
+                    "note": "evidence only; no group is excluded or classified safe in phase 1"})
+    return out
+
+
+def group_record(gids: list[int]) -> list[dict]:
+    """R2 (G-2): numeric and named groups, so implicit system groups can be told apart from real sharing."""
+    import grp  # POSIX only
+
+    out = []
+    for gid in sorted(set(gids)):
+        try:
+            name = grp.getgrgid(gid).gr_name
+        except KeyError:
+            name = None
+        out.append({"gid": gid, "name": name})
+    return out
 
 
 # --- the 'act' entry point (runs as the target account) -----------------------------------------------------------
@@ -192,7 +340,7 @@ def _free_id(used: set[int], start: int = 4300) -> int:
     return value
 
 
-def create_accounts(log: list) -> dict:
+def create_accounts(log: list, assess_paths: list[str] | None = None) -> dict:
     """Create the two accounts and their own groups; no password, no home, no shell, no admin rights."""
     require_root()
     ids = {}
@@ -226,8 +374,23 @@ def create_accounts(log: list) -> dict:
         raise Stop(2, "accounts can only be created on Linux or macOS; other platforms are never evidence")
     for name in (SVC, OTHER):
         ids[name] = account_record(name, log)
-    if set(ids[SVC]["groups"]) & set(ids[OTHER]["groups"]):
-        raise Stop(1, "the two accounts share a group")
+    shared = sorted(set(ids[SVC]["groups"]) & set(ids[OTHER]["groups"]))
+    service_gid = ids[SVC].get("gid")
+    other_gid = ids[OTHER].get("gid")
+    membership = {
+        "other_in_service_group": service_gid in ids[OTHER]["groups"],
+        "service_in_other_group": other_gid in ids[SVC]["groups"],
+        "service_primary_gid": service_gid, "other_primary_gid": other_gid,
+    }
+    # R2 (G-2): record both identities, service-group membership and the exact shared groups BEFORE any STOP.
+    # The rule itself is unchanged (strict: any shared group is STOP 1); a narrower rule needs a founder decision.
+    log.append({"accounts": ids, "service_group_membership": membership, "shared_groups": group_record(shared),
+                "shared_group_assessment": shared_group_assessment(shared, list(assess_paths or []))})
+    if membership["other_in_service_group"] or membership["service_in_other_group"]:
+        raise Stop(1, "an account is in the other's primary group (issued rule: the second UID has the service group)")
+    if shared:
+        raise Stop(1, "the two accounts share a group: " + ", ".join(
+            f"{g['gid']}({g['name']})" for g in group_record(shared)))
     return ids
 
 
@@ -247,9 +410,14 @@ def account_record(name: str, log: list) -> dict:
         log.append(groups)
         admin = bool({"sudo", "wheel", "admin", "root"} & set(groups["stdout"].split()))
     record = {"name": name, "uid": result.get("uid"), "gid": result.get("gid"), "groups": result.get("groups", []),
+              "group_names": group_record(result.get("groups", [])) if result.get("ok") else [],
               "no_sudo": bool(no_sudo), "admin_group": admin, "interpreter_usable": result.get("ok") is True}
     if not record["interpreter_usable"]:
-        raise Stop(1, f"the interpreter cannot be run as {name}")
+        # R2 (G-1): record the raw failure and a classified diagnosis before the STOP
+        diagnosis = access_diagnosis(name)
+        log.append({"account_record": record, "act_result": result, "diagnosis": diagnosis})
+        raise Stop(1, f"the interpreter cannot be run as {name}: {diagnosis['category']}")
+    log.append({"account_record": record})
     if not record["no_sudo"] or admin:
         raise Stop(1, f"{name} has sudo or administrator rights; results would be meaningless")
     return record

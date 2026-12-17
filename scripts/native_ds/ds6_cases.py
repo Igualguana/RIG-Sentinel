@@ -102,6 +102,7 @@ def main() -> int:
         c.require_root()
         c.validate_base(base)  # F-RVSA2-13
         validated = True
+        c.use_staged_harness(base)  # R2 (P-1): run the accounts from the copy staged by setup
         if c.system() not in ("linux", "macos"):
             raise c.Stop(2, "DS-6 evidence is native Linux or macOS only")
         src = os.path.join(base, "src")

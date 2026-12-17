@@ -40,16 +40,24 @@ def probe(repo: str, evidence: str, base: str) -> dict:
     image = os.path.join(base, "probe.dmg")
     mount_point = os.path.join(base, "probe_mnt")
     try:
-        try:
-            caps["accounts"] = c.create_accounts(log)
-        except c.Stop as stop:
-            missing.append("accounts: " + stop.reason)
-            return {"capabilities": caps, "missing": missing, "log": log}
+        # R2 (P-1): the base exists and the harness is staged under it BEFORE any account runs anything
         if not os.path.isdir(base):
             os.makedirs(base, 0o755)
             created_base = True
         os.chown(base, 0, 0)
         os.chmod(base, 0o755)
+        pre = [c.path_record(p) for p in c.ancestors(base)]
+        if os.path.realpath(base) != base or any(r["uid"] != 0 or int(r["mode"], 8) & 0o022 for r in pre):
+            caps["base_ancestors"] = pre
+            missing.append("base or its ancestors unsafe: nothing is staged and no account is created")
+            return {"capabilities": caps, "missing": missing, "log": log}
+        caps["staged_harness"] = c.stage_harness(base)
+        try:
+            assess = c.ancestors(base) + [os.path.join(base, "harness"), caps["staged_harness"]]
+            caps["accounts"] = c.create_accounts(log, assess)
+        except c.Stop as stop:
+            missing.append("accounts: " + stop.reason)
+            return {"capabilities": caps, "missing": missing, "log": log}
         caps["base_ancestors"] = [c.path_record(p) for p in c.ancestors(base)]
         bad = [r["path"] for r in caps["base_ancestors"] if r["uid"] != 0 or int(r["mode"], 8) & 0o022]
         if bad:
@@ -122,13 +130,13 @@ def probe(repo: str, evidence: str, base: str) -> dict:
         if os.path.exists(image):
             os.unlink(image)
         c.delete_accounts(log)
-        for path in (mount_point, os.path.join(base, "probe"), os.path.join(base, "src")):
+        for path in (mount_point, os.path.join(base, "probe"), os.path.join(base, "src"), os.path.join(base, "harness")):
             if not os.path.ismount(path):
                 shutil.rmtree(path, ignore_errors=True)
         if created_base and not os.path.ismount(mount_point):
             shutil.rmtree(base, ignore_errors=True)
-        left = [p for p in (mount_point, image, os.path.join(base, "probe"), os.path.join(base, "src"))
-                if os.path.lexists(p)]
+        left = [p for p in (mount_point, image, os.path.join(base, "probe"), os.path.join(base, "src"),
+                            os.path.join(base, "harness")) if os.path.lexists(p)]
         if left:
             missing.append("cleanup: not removed: " + ", ".join(left))
         cleanup["left"] = left
