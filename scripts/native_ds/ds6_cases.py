@@ -28,6 +28,8 @@ def _tree(base: str, name: str) -> dict:
     audit = os.path.join(anc, "audit")
     c.make_dir(audit, c.SVC, 0o700)
     tree.update({"anc": anc, "audit2": audit})
+    # R4 (F-RVSA6-04): the two nodes made here are checked like the rest of the tree, before the case's change
+    c.verify_identities(c.ancestors(audit), "case " + name + " anc/audit2")
     return tree
 
 
@@ -118,7 +120,8 @@ def main() -> int:
     finally:
         if validated:
             shutil.rmtree(os.path.join(base, "cases"), ignore_errors=True)
-    c.write_json(args.evidence, "ds6.json", {"test": "DS-6", "system": c.system(), "results": results})
+    c.write_json(args.evidence, "ds6.json", {"test": "DS-6", "system": c.system(), "results": results,
+                                            "identity_checks": c.IDENTITY_CHECKS})
     for item in results:
         print(item["case"], item["result"], item.get("stop") or "")
     return 0 if results and all(r["result"] == "AS_EXPECTED" for r in results) else 1

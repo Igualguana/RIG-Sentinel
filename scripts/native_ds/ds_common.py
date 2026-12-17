@@ -7,7 +7,9 @@ Roles:
 * the orchestrating scripts run as root (``sudo -n``) on a disposable CI runner, for setup only;
 * every attempt that measures access runs as one of two dedicated, non-administrator accounts, through
   ``sudo -n -u <account>`` and the ``act`` entry point of this module;
-* the service UID is ``rsds_svc``; the second UID is ``rsds_other``. They share no group.
+* the service UID is ``rsds_svc``; the second UID is ``rsds_other``. On Linux they share no group (any shared group
+  is STOP 1). On macOS they may share only the system groups of the closed list ``TOLERATED_GROUPS``, each re-checked
+  by ``verify_identities()`` (R4, N-3 phase 2); any other shared group is STOP 1.
 
 Nothing here is evidence unless it ran natively on Linux or macOS (SC-C4-01 R1, N-6). Standard library only.
 """
@@ -52,6 +54,21 @@ MACOS_DANGEROUS_RIGHTS = (
     "add_file", "add_subdirectory", "delete_child", "delete", "write", "append",
     "writeattr", "writeextattr", "writesecurity", "chown",
 )
+# R4 (CC-SA-R4, N-3 phase 2, RV-SA5): the closed list of macOS system groups that every local account gets.
+# gid: (name, machines, nested groups as (gid, name)). A shared group is tolerated only if gid, name, machine and
+# its exact definition match AND verify_identities() finds no route to a right. Linux tolerates no shared group.
+WELL_KNOWN_GUID_PREFIX = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF"
+TOLERATED_GROUPS = {
+    12: ("everyone", ("x86_64", "arm64"), ()),
+    61: ("localaccounts", ("x86_64", "arm64"), ()),
+    100: ("_lpoperator", ("x86_64", "arm64"), ((61, "localaccounts"), (98, "_lpadmin"))),
+    701: ("com.apple.sharepoint.group.1", ("arm64",), ((12, "everyone"),)),
+}
+# F-RVSA5-03: GeneratedUIDs read and checked on every macOS verification, whatever groups are shared.
+GUID_CHECKED_GROUPS = ((12, "everyone"), (61, "localaccounts"), (98, "_lpadmin"))
+FORBIDDEN_GROUPS = ("admin", "_lpadmin", "wheel")
+IDENTITY_CHECKS: list[dict] = []  # every verification of this process; each script writes it to its evidence
+ACTIVE_BASE: str | None = None  # set by validate_base(); used by the share-point check (F-RVSA5-04)
 
 
 class Stop(Exception):
@@ -91,6 +108,8 @@ def validate_base(base: str) -> str:
     parts = [p for p in base.split("/") if p]
     if len(parts) < 2 or parts[-1] != BASE_NAME:
         raise Stop(4, f"--base must be at least two levels deep and end in '/{BASE_NAME}'")
+    global ACTIVE_BASE
+    ACTIVE_BASE = base  # R4: the base whose ancestors and subtree no share point may export
     return base
 
 
@@ -580,15 +599,173 @@ def create_accounts(log: list, assess_paths: list[str] | None = None) -> dict:
         "service_primary_gid": service_gid, "other_primary_gid": other_gid,
     }
     # R2 (G-2): record both identities, service-group membership and the exact shared groups BEFORE any STOP.
-    # The rule itself is unchanged (strict: any shared group is STOP 1); a narrower rule needs a founder decision.
+    # R4: Linux keeps the strict rule (any shared group is STOP 1); macOS tolerates only the closed list
+    # TOLERATED_GROUPS, and only while every verify_identities() condition holds.
     log.append({"accounts": ids, "service_group_membership": membership, "shared_groups": group_record(shared),
                 "shared_group_assessment": shared_group_assessment(shared, list(assess_paths or []))})
     if membership["other_in_service_group"] or membership["service_in_other_group"]:
         raise Stop(1, "an account is in the other's primary group (issued rule: the second UID has the service group)")
-    if shared:
+    if shared and system() != "macos":
+        # Linux: N-1 unchanged, any shared group is STOP 1
         raise Stop(1, "the two accounts share a group: " + ", ".join(
             f"{g['gid']}({g['name']})" for g in group_record(shared)))
+    # R4 (N-3 phase 2): on macOS a shared group passes only through the closed list and every R-3 condition; on
+    # Linux the same call re-checks the strict rule. Run on every system so the evidence always has this record.
+    verify_identities(list(assess_paths or []), "accounts")
     return ids
+
+
+def well_known_guid(gid: int) -> str:
+    return f"{WELL_KNOWN_GUID_PREFIX}{gid:08X}"
+
+
+def dscl_read(record: str, keys: list[str]) -> dict:
+    """R4 (F-RVSA5-03): read a Directory Services record. A failure to read is STOP 1, never 'absent'.
+    'values' maps each key present to its tokens; 'raw' keeps each value as one string."""
+    result = run(["dscl", ".", "-read", record, *keys])
+    if result["rc"] != 0:
+        raise Stop(1, f"dscl could not read {record}: rc {result['rc']}")
+    raw: dict[str, list[str]] = {}
+    key = None
+    for line in result["stdout"].splitlines():
+        if line.startswith(" ") and key is not None:
+            raw[key].append(line.strip())
+        elif ":" in line:
+            key, _, rest = line.partition(":")
+            raw[key] = [rest.strip()] if rest.strip() else []
+    return {"argv": result["argv"], "raw": {k: " ".join(v) for k, v in raw.items()},
+            "values": {k: " ".join(v).split() for k, v in raw.items()}, "stderr": redact(result["stderr"])}
+
+
+def check_group_definitions(shared: list[int], machine: str) -> list[dict]:
+    """R-2 and R-3.4 (F-RVSA5-03): every shared group other than the accounts' own is on the closed list for this
+    machine; its name, PrimaryGroupID, absence of explicit members and exact NestedGroups are re-read; every nested
+    GUID must equal the GeneratedUID read on the runner for the expected group. Any difference is STOP 1."""
+    out = []
+    guids = {}
+    for gid, name in GUID_CHECKED_GROUPS:
+        read = dscl_read("/Groups/" + name, ["PrimaryGroupID", "GeneratedUID"])
+        if read["values"].get("PrimaryGroupID") != [str(gid)] or \
+                read["values"].get("GeneratedUID") != [well_known_guid(gid)]:
+            raise Stop(1, f"group {name}: PrimaryGroupID/GeneratedUID {read['raw']} differ from {gid}/"
+                          f"{well_known_guid(gid)}")
+        guids[gid] = read
+    out.append({"generated_uids": guids})
+    names = {g["gid"]: g["name"] for g in group_record(shared)}
+    for gid in shared:
+        entry = TOLERATED_GROUPS.get(gid)
+        if entry is None or machine not in entry[1] or names.get(gid) != entry[0]:
+            raise Stop(1, f"shared group {gid}({names.get(gid)}) is not on the closed list for {machine}")
+        name, _, nested = entry
+        read = dscl_read("/Groups/" + name, ["PrimaryGroupID", "GroupMembership", "NestedGroups", "RealName"])
+        values = read["values"]
+        if values.get("PrimaryGroupID") != [str(gid)]:
+            raise Stop(1, f"group {name}: PrimaryGroupID {values.get('PrimaryGroupID')} is not {gid}")
+        if "GroupMembership" in values:
+            raise Stop(1, f"group {name}: has explicit members {values['GroupMembership']}")
+        expected = sorted(well_known_guid(n) for n, _ in nested)
+        if sorted(values.get("NestedGroups", [])) != expected:
+            raise Stop(1, f"group {name}: NestedGroups {values.get('NestedGroups', [])} differ from {expected}")
+        out.append({"gid": gid, "name": name, "definition": read, "nested_expected": expected})
+    return out
+
+
+def check_share_points() -> list[dict]:
+    """R4 (F-RVSA5-04): tolerating group 701 needs every share point to export neither '/', nor an ancestor of the
+    base, nor the base or anything under it. Every share point is checked; a read failure is STOP 1."""
+    if ACTIVE_BASE is None:
+        raise Stop(1, "share-point check without a validated base")
+    real_base = os.path.realpath(ACTIVE_BASE)
+    protected = {os.path.realpath(p) for p in ancestors(real_base)}
+    listed = run(["dscl", ".", "-list", "/SharePoints"])
+    if listed["rc"] != 0:
+        raise Stop(1, f"dscl could not list /SharePoints: rc {listed['rc']}")
+    out = []
+    for name in [line.strip() for line in listed["stdout"].splitlines() if line.strip()]:
+        read = dscl_read("/SharePoints/" + name, ["directory_path"])
+        exported = read["raw"].get("directory_path", "")
+        if not exported.startswith("/"):
+            raise Stop(1, f"share point {name}: directory_path {exported!r} is not an absolute path")
+        target = os.path.realpath(exported)
+        if target in protected or target.startswith(real_base + "/"):
+            raise Stop(1, f"share point {name} exports {target}, which is / , an ancestor of the base or under it")
+        out.append({"name": name, "directory_path": exported, "realpath": target})
+    return out
+
+
+def check_paths_for_groups(paths: list[str], gids: list[int], names: list[str]) -> list[dict]:
+    """R-3.2 and R-3.3 (F-RVSA5-01): no path is owned by a tolerated group with the group-write bit, and no ACL
+    entry names a tolerated group (by name or gid) with ANY allow right; `everyone` is always included. A path
+    that cannot be read, or whose ACL cannot be read, is STOP 1."""
+    idents = set(names) | {str(g) for g in gids} | {"everyone", "12"}
+    findings, records = [], []
+    for path in paths:
+        try:
+            st = os.lstat(path)
+        except OSError as error:
+            raise Stop(1, f"cannot lstat {path}: {errno_mod.errorcode.get(error.errno, error.errno)}")
+        acl = acl_text(path)
+        if acl["rc"] != 0:
+            raise Stop(1, f"ACL of {path} could not be read: rc {acl['rc']}")
+        if st.st_gid in gids and st.st_mode & 0o020:
+            findings.append({"path": path, "kind": "group-write bit", "gid": st.st_gid})
+        for line in acl["text"].splitlines():
+            match = re.match(r"\s*\d+:\s+(\S+)\s+(inherited\s+)?(allow|deny)\s+(\S+)", line)
+            if match and match.group(3) == "allow" and match.group(1).split(":")[-1] in idents:
+                findings.append({"path": path, "kind": "acl", "entry": line.strip()})
+        records.append({"path": path, "gid": st.st_gid, "mode": oct(stat.S_IMODE(st.st_mode))})
+    if findings:
+        raise Stop(1, "a tolerated group has a route to a right: " + json.dumps(findings, sort_keys=True))
+    return records
+
+
+def verify_identities(paths: list[str], where: str) -> dict:
+    """R4 (N-3 phase 2; F-RVSA5-02): re-derive both accounts' groups and re-check every condition at `where`
+    (accounts, setup, each case tree right after build_case_tree(), before teardown). Any failure or change is
+    STOP 1. The record is kept in IDENTITY_CHECKS before any STOP, so the evidence shows what failed."""
+    record: dict = {"where": where, "utc": now(), "paths": list(paths)}
+    IDENTITY_CHECKS.append(record)
+    try:
+        groups = {}
+        for name in (SVC, OTHER):
+            listed = run(["id", "-G", name])
+            if listed["rc"] != 0:
+                raise Stop(1, f"cannot list the groups of {name}: rc {listed['rc']}")
+            groups[name] = sorted(int(x) for x in listed["stdout"].split())
+        record["groups"] = groups
+        primary = {SVC: gid_of(SVC), OTHER: gid_of(OTHER)}
+        if primary[SVC] in groups[OTHER] or primary[OTHER] in groups[SVC]:
+            raise Stop(1, "an account is in the other's primary group (issued rule: the second UID has the service group)")
+        shared = sorted(set(groups[SVC]) & set(groups[OTHER]))
+        record["shared"] = shared
+        if system() != "macos":
+            if shared:
+                raise Stop(1, "the two accounts share a group: " + ", ".join(map(str, shared)))
+            record["result"] = "OK"
+            return record
+        machine = platform.machine()
+        expected = sorted(g for g, entry in TOLERATED_GROUPS.items() if machine in entry[1])
+        record["machine"], record["expected_shared"] = machine, expected
+        for name in (SVC, OTHER):
+            if sorted(set(groups[name]) - {primary[name]}) != expected:
+                raise Stop(1, f"{name}: groups {groups[name]} are not exactly its own group plus {expected}")
+            sudo = run(["sudo", "-n", "-l", "-U", name])
+            if "not allowed" not in sudo["stdout"] + sudo["stderr"]:
+                raise Stop(1, f"{name}: sudo -l does not show 'not allowed'")
+            for group in FORBIDDEN_GROUPS:
+                member = run(["dsmemberutil", "checkmembership", "-U", name, "-G", group])
+                if member["rc"] != 0 or "is not a member" not in member["stdout"]:
+                    raise Stop(1, f"{name}: membership of {group} not shown absent: {member['stdout'].strip()}")
+        record["definitions"] = check_group_definitions(shared, machine)
+        if 701 in shared:
+            record["share_points"] = check_share_points()
+        names = [TOLERATED_GROUPS[g][0] for g in shared]
+        record["paths_checked"] = check_paths_for_groups(list(paths), shared, names)
+        record["result"] = "OK"
+        return record
+    except Stop as stop:
+        record["result"], record["stop"] = "STOP", str(stop)
+        raise
 
 
 def account_record(name: str, log: list) -> dict:
@@ -776,7 +953,10 @@ def operator_acl_check(paths: list[str]) -> list[dict]:
     """
     findings = []
     for path in paths:
-        text = acl_text(path)["text"]
+        record = acl_text(path)
+        if record["rc"] != 0:  # R4 (F-RVSA5-01): an ACL that cannot be read is never "no ACL"
+            raise Stop(1, f"ACL of {path} could not be read: rc {record['rc']}")
+        text = record["text"]
         if system() == "macos":
             for line in text.splitlines():
                 match = re.match(r"\s*\d+:\s+(\S+)\s+(inherited\s+)?(allow|deny)\s+(\S+)", line)
@@ -784,6 +964,10 @@ def operator_acl_check(paths: list[str]) -> list[dict]:
                     continue
                 identity = match.group(1).split(":")[-1]
                 rights = set(match.group(4).split(","))
+                if identity in ("everyone", "12"):  # R4 (F-RVSA5-01): any allow right for everyone is reported
+                    findings.append({"path": path, "identity": identity, "inherited": bool(match.group(2)),
+                                     "rights": sorted(rights)})
+                    continue
                 if identity in (SVC, "root") or not rights & set(MACOS_DANGEROUS_RIGHTS):
                     continue
                 findings.append({"path": path, "identity": identity, "inherited": bool(match.group(2)),
@@ -885,7 +1069,19 @@ def build_case_tree(base: str, case: str) -> dict:
     scratch = os.path.join(case_dir, "o")
     make_dir(scratch, OTHER, 0o700)
     make_dir(os.path.join(scratch, "fake"), OTHER, 0o700)
-    return {"case_dir": case_dir, "parent": parent, "audit": audit, "chain": chain, "scratch": scratch}
+    tree = {"case_dir": case_dir, "parent": parent, "audit": audit, "chain": chain, "scratch": scratch}
+    # R4 (F-RVSA5-02): R-3 on this case's tree and its ancestors, before any DS operation of the case
+    verify_identities(ancestors(chain) + [os.path.join(chain, MEMBER), os.path.join(audit, CHAIN_EMPTY), scratch,
+                                          os.path.join(scratch, "fake")], "case " + case)
+    return tree
+
+
+def tree_paths(root: str) -> list[str]:
+    """R4: ``root`` and every directory and file below it (no link followed), for verify_identities()."""
+    out = [root]
+    for current, dirs, files in os.walk(root, followlinks=False):
+        out += [os.path.join(current, n) for n in sorted(dirs) + sorted(files)]
+    return out
 
 
 def traversal_problems(path: str) -> list[str]:

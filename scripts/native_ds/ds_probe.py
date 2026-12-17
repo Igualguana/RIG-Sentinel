@@ -180,6 +180,7 @@ def main() -> int:
         result = {"missing": ["probe error: " + traceback.format_exc()[-2000:]], "capabilities": {}, "log": []}
     result["mode"] = "probe-only"
     result["scope"] = "capability probe for SC-C4-01 Stage A; no DS case was run; not Stage A evidence"
+    result["identity_checks"] = c.IDENTITY_CHECKS  # R4: every R-3 verification, OK or STOP
     result["result"] = "CAPABLE" if not result["missing"] else "STOP 1"
     c.write_json(args.evidence, "probe.json", result)
     print(result["result"])

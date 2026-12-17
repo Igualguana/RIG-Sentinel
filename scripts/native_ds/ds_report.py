@@ -81,6 +81,33 @@ def build(evidence: str, mode: str) -> dict:
                     problems.append(f"unexpected row {case}: {row['result']}")
                     if row.get("stop") or row.get("result") == "STOP":
                         stops.append(f"{case}: {row.get('stop') or 'STOP'}")
+        # R4: an incomplete teardown, a STOP before teardown, or any STOP in an identity check is a STOP
+        teardown = _load(evidence, "teardown.json")
+        if teardown is None or teardown.get("result") != "DONE":
+            problems.append("teardown did not complete: " + str((teardown or {}).get("result")))
+            stops.append("STOP: teardown did not complete")
+        # R4 (F-RVSA6-01): fail-closed; only an explicit "OK" counts
+        pre = (teardown or {}).get("pre_teardown_check") or {}
+        if pre.get("result") != "OK":
+            stops.append("STOP 1: check before teardown is not OK: " + str(pre.get("result")) + " " +
+                         str(pre.get("stop") or pre.get("reason") or ""))
+        required = {"setup.json": ("accounts", "setup"), "ds1.json": (), "ds2.json": (), "ds6.json": ()}
+        for file, wheres in required.items():
+            data = _load(evidence, file)
+            if data is None:
+                continue  # a missing file is already a STOP above (setup) or a MISSING row (cases)
+            checks = data.get("identity_checks")
+            if not isinstance(checks, list) or not checks:
+                stops.append(f"STOP 1: {file} has no identity check")
+                continue
+            for check in checks:
+                if not isinstance(check, dict) or check.get("result") != "OK":
+                    stops.append(f"STOP 1: identity check '{(check or {}).get('where')}' in {file} is not OK: "
+                                 f"{(check or {}).get('stop') or (check or {}).get('result')}")
+            seen = {check.get("where") for check in checks if isinstance(check, dict)}
+            for where in wheres:
+                if where not in seen:
+                    stops.append(f"STOP 1: {file} lacks the mandatory identity check '{where}'")
         if system not in REQUIRED:
             problems.append("platform is not Linux or macOS: never evidence (N-6)")
             stops.append("STOP 2: platform is not Linux or macOS")

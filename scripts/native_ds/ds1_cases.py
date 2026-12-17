@@ -253,7 +253,8 @@ def main() -> int:
     finally:
         if validated:
             shutil.rmtree(os.path.join(base, "cases"), ignore_errors=True)
-    c.write_json(args.evidence, "ds1.json", {"test": "DS-1", "system": c.system(), "results": results})
+    c.write_json(args.evidence, "ds1.json", {"test": "DS-1", "system": c.system(), "results": results,
+                                            "identity_checks": c.IDENTITY_CHECKS})
     for item in results:
         print(item["case"], item["result"], item.get("stop") or "")
     good = results and all(r["result"] == "AS_EXPECTED" for r in results)

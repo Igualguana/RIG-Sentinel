@@ -37,6 +37,18 @@ by root, not group- or world-writable; no link followed). The Linux runner image
 Linux base is `/rig_sentinel_ds/rig_ds`; its parent is created by the harness and removed again at the end.
 A failed check is STOP 4 and leaves the filesystem as it was.
 
+## Shared groups (R4, N-3 phase 2)
+
+Linux: any group shared by the two accounts is STOP 1 (unchanged). macOS: a shared group is tolerated only if it
+is on the closed list `TOLERATED_GROUPS` (gid, name, machine and exact `dscl` definition, with the nested GUIDs
+checked against the `GeneratedUID` read on the runner) and `verify_identities()` finds no route to a right: no
+`sudo`, no `admin`/`_lpadmin`/`wheel` membership, no group-write bit and no ACL entry for the group on any checked
+path (any `allow` entry for `everyone` is STOP), and, for group 701 (arm64 only), no share point exporting `/`, an
+ancestor of the base or anything under it. It runs at account creation, after the source copy in setup, right after
+every `build_case_tree()` (and DS-6's extra `anc/audit` nodes), and before teardown. Any read failure (`dscl`,
+`ls -le`, `getfacl`, `id`) is STOP 1. In `cases` mode the report counts a run only if every identity check says `OK`,
+`setup.json` holds the `accounts` and `setup` checks, and the check before teardown says `OK` (RV-SA6).
+
 ## Files
 
 | File | Role |

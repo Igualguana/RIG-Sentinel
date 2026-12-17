@@ -46,6 +46,10 @@ def setup(repo: str, evidence: str, base: str) -> dict:
     record["accounts"] = c.create_accounts(log, c.ancestors(base) + [os.path.join(base, "harness"),
                                                           record["staged_harness"]])
     record["src"] = c.copy_source(repo, base)
+    # R4 (F-RVSA5-02): R-3 again once the source copy exists (base, harness, the whole <base>/src)
+    c.verify_identities(c.ancestors(base) + c.tree_paths(os.path.join(base, "harness")) + c.tree_paths(record["src"]),
+                        "setup")
+    record["identity_checks"] = c.IDENTITY_CHECKS
     vdir = os.path.join(base, "v3")
     c.make_dir(vdir, c.OTHER, 0o711)
     record["v3_base_volume"] = c.v3_behaviour(vdir)
@@ -66,10 +70,25 @@ def setup(repo: str, evidence: str, base: str) -> dict:
 def teardown(base: str) -> dict:
     c.require_root()
     log: list = []
+    # R4 (R-3.6): the last check, before anything is removed. A STOP is recorded and teardown still cleans up.
+    pre_check: dict = {"result": "NOT_RUN", "reason": "the base is absent or not a real directory"}
+    try:
+        if os.path.isdir(base) and not os.path.islink(base):
+            pre_check = c.verify_identities(c.ancestors(base) + c.tree_paths(base), "before teardown")
+    except c.Stop as stop:
+        pre_check = {"result": "STOP", "stop": str(stop)}
+    except Exception as error:  # fail-closed: an unexpected error is a STOP, never a pass
+        pre_check = {"result": "STOP", "stop": "pre-teardown check error: " + repr(error)}
+    # R4 (F-RVSA4-06): lstat the base before looking at <base>/vo_mnt; detach only below a safe, real directory
+    base_record = c._lstat_record(base)
+    unsafe = "base not present" if base_record["state"] == "absent" else c._unsafe_reason(base_record)
     for name in ("vo_mnt",):
         mount_point = os.path.join(base, name)
-        if c.system() == "macos" and os.path.isdir(mount_point):
+        if c.system() == "macos" and unsafe is None and os.path.isdir(mount_point) and \
+                not os.path.islink(mount_point):
             log.append(c.run(["hdiutil", "detach", "-force", mount_point]))
+        elif c.system() == "macos":
+            log.append({"detach_skipped": unsafe or "no real directory at " + mount_point})
     c.delete_accounts(log)
     removal = c.remove_base(base)  # R3: lstat first; a link or an unsafe directory is refused, never followed
     still_mounted = [m for m in (os.path.join(base, "vo_mnt"),) if os.path.ismount(m)]
@@ -77,7 +96,7 @@ def teardown(base: str) -> dict:
     complete = not os.path.lexists(base) and not still_mounted and not removal.get("refused") and \
         not removal.get("parent_left")
     return {"log": log, "removal": removal, "removed": not os.path.lexists(base), "still_mounted": still_mounted,
-            "complete": complete}
+            "complete": complete, "pre_teardown_check": pre_check, "identity_checks": c.IDENTITY_CHECKS}
 
 
 def main() -> int:
@@ -101,6 +120,8 @@ def main() -> int:
             result["base_preflight"] = stop.records  # R3: what was checked; nothing was changed
     except Exception:
         result = {"result": "ERROR", "error": traceback.format_exc()[-2000:]}
+    # R4 (F-RVSA6-02): every identity check of this process is kept, also after a STOP or an error
+    result["identity_checks"] = c.IDENTITY_CHECKS
     c.write_json(args.evidence, args.action + ".json", result)
     print(result["result"], result.get("stop") or result.get("error") or "")
     return 0 if result["result"] in ("READY", "DONE") else 3
