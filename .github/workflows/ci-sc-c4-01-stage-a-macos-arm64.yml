@@ -1,0 +1,156 @@
+name: RIG Sentinel SC-C4-01 Stage A (macOS Apple Silicon)
+
+# Genesis B2-M2-C4-H2, SC-C4-01 Stage A (issued SA-1 and SC-C4-01 R1). Native directory-security evidence for
+# DS-1, DS-2 and DS-6 with two non-administrator accounts. The harness lives in scripts/native_ds/ and is run only
+# by explicit path; no file there can be collected by the repository-wide pytest run (isolation rules I-1 ... I-6).
+# A pull_request run is a capability PROBE only. The DS cases run only on a manual dispatch with mode=cases.
+# A missing capability, a failed, skipped, cancelled or timed-out case never passes. This workflow is NOT a
+# required check; branch protection and every existing workflow are unchanged. This is the macOS arm64 workflow,
+# kept separate for runner capacity; the runner label is pinned to macos-26 and the job fails unless both the runner
+# and the interpreter are arm64.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "probe = capability probe only; cases = DS-1, DS-2, DS-6"
+        type: choice
+        options: [probe, cases]
+        default: probe
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sc-c4-01-stage-a-macos-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+  DS_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'probe' }}
+  SAFEPATH_BLOB: b7e6c145e15f2de0240353d87d029f063a257b75
+
+jobs:
+  stage-a:
+    name: SC-C4-01 Stage A / ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-26, python: "3.11" }
+          - { os: macos-26, python: "3.12" }
+          - { os: macos-26, python: "3.13" }
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out the exact commit under test
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6 (v6.1.0)
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (v6.3.0)
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Record commit, blobs and system
+        id: record
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ds-evidence"
+          {
+            echo "mode: $DS_MODE"
+            echo "commit: $(git rev-parse HEAD)"
+            git ls-files -s src/rig_sentinel/audit/safepath.py src/rig_sentinel/audit/storage_errors.py scripts/native_ds .github/workflows/ci-sc-c4-01-stage-a.yml .github/workflows/ci-sc-c4-01-stage-a-macos-arm64.yml
+            echo "uname -a: $(uname -a)"
+            echo "uname -m: $(uname -m)"
+            echo "runner uid: $(id -u)"
+            echo "ImageOS: ${ImageOS:-unknown} ImageVersion: ${ImageVersion:-unknown}"
+            python -VV
+          } | tee "$RUNNER_TEMP/ds-evidence/system-info.txt"
+
+      - name: Require a native arm64 runner and interpreter
+        id: arch
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          test "$(python -c 'import platform; print(platform.machine())')" = "arm64"
+
+      - name: Require the reviewed C2 source and no Protocol A code (SA-2, STOP 7, STOP 8)
+        id: guard
+        run: |
+          set -euo pipefail
+          blob="$(git ls-files -s src/rig_sentinel/audit/safepath.py | awk '{print $2}')"
+          if [ "$blob" != "$SAFEPATH_BLOB" ]; then echo "STOP 7: safepath.py blob $blob is not the reviewed one"; exit 1; fi
+          if grep -rnE "def recover\(|inspect_locked" src/; then echo "STOP 8: Protocol A code present"; exit 1; fi
+
+      - name: Isolation check I-6
+        id: isolation
+        run: python scripts/native_ds/ds_isolation_check.py --root . --out "$RUNNER_TEMP/ds-evidence/isolation.json"
+
+      - name: Capability probe (no case is run)
+        if: ${{ success() && env.DS_MODE == 'probe' }}
+        run: sudo -n "$(command -v python)" scripts/native_ds/ds_probe.py --repo "$PWD" --evidence "$RUNNER_TEMP/ds-evidence"
+
+      - name: Setup (accounts, base, records)
+        id: setup
+        if: ${{ success() && env.DS_MODE == 'cases' }}
+        run: sudo -n "$(command -v python)" scripts/native_ds/ds_setup.py setup --repo "$PWD" --evidence "$RUNNER_TEMP/ds-evidence"
+
+      # F-RVSA2-06: fail-closed barrier. The DS cases start only if every precondition step really succeeded;
+      # a failed or skipped precondition (STOP 7, STOP 8, I-6, Setup) fails this step and no DS case starts.
+      - name: Fail-closed gate for the DS cases
+        id: gate
+        if: ${{ !cancelled() && env.DS_MODE == 'cases' }}
+        env:
+          RECORD: ${{ steps.record.outcome }}
+          GUARD: ${{ steps.guard.outcome }}
+          ISOLATION: ${{ steps.isolation.outcome }}
+          SETUP: ${{ steps.setup.outcome }}
+          ARCH: ${{ steps.arch.outcome }}
+        run: |
+          set -euo pipefail
+          for name in RECORD GUARD ISOLATION SETUP ARCH; do
+            value="${!name}"
+            echo "$name: $value"
+            if [ "$value" != "success" ]; then echo "STOP: precondition $name is $value; no DS case may start"; exit 1; fi
+          done
+
+      - name: DS-1
+        if: ${{ !cancelled() && env.DS_MODE == 'cases' && steps.gate.outcome == 'success' }}
+        run: sudo -n "$(command -v python)" scripts/native_ds/ds1_cases.py --evidence "$RUNNER_TEMP/ds-evidence"
+
+      - name: DS-2
+        if: ${{ !cancelled() && env.DS_MODE == 'cases' && steps.gate.outcome == 'success' }}
+        run: sudo -n "$(command -v python)" scripts/native_ds/ds2_cases.py --evidence "$RUNNER_TEMP/ds-evidence"
+
+      - name: DS-6
+        if: ${{ !cancelled() && env.DS_MODE == 'cases' && steps.gate.outcome == 'success' }}
+        run: sudo -n "$(command -v python)" scripts/native_ds/ds6_cases.py --evidence "$RUNNER_TEMP/ds-evidence"
+
+      - name: Teardown
+        if: ${{ always() && env.DS_MODE == 'cases' }}
+        run: sudo -n "$(command -v python)" scripts/native_ds/ds_setup.py teardown --evidence "$RUNNER_TEMP/ds-evidence"
+
+      - name: Report, scope, STOP status and manifest
+        if: ${{ !cancelled() }}
+        run: sudo -n "$(command -v python)" scripts/native_ds/ds_report.py --mode "$DS_MODE" --evidence "$RUNNER_TEMP/ds-evidence"
+
+      - name: Upload evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6 (v6.0.0)
+        with:
+          name: sc-c4-01-stage-a-${{ env.DS_MODE }}-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/ds-evidence
+          if-no-files-found: error
+          retention-days: 90
