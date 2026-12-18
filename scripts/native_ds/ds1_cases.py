@@ -64,20 +64,36 @@ def _restore(tree: dict) -> None:
 
 
 def case_1b(base: str, src: str) -> dict:
+    """R4.4 (ALT-4 P-2): three NAMED attempts, each recorded: (i) rename the chain directory; (ii) remove the empty
+    chain directory (delete_child); (iii) create a substitute chain directory (add_subdirectory). The gap is shown if
+    at least one succeeds; STOP 3 if none does or the operator check misses the entry (proposed 40_ section 4)."""
     tree = c.build_case_tree(base, "1-b")
     entry = c.run(["chmod", "+a", c.OTHER + " allow search,delete_child,add_subdirectory", tree["audit"]])
-    attempt = c.as_account(c.OTHER, "rename", tree["chain"], os.path.join(tree["audit"], "chain-" + "f" * 32))
+    acl = c.operator_acl_check([tree["audit"]])  # before the attempts, which may remove an entry
+    attempts = {"rename_chain": c.as_account(c.OTHER, "rename", tree["chain"],
+                                             os.path.join(tree["audit"], "chain-" + "f" * 32))}
     _restore(tree)
+    empty = os.path.join(tree["audit"], c.CHAIN_EMPTY)
+    attempts["remove_empty_chain"] = c.as_account(c.OTHER, "rmdir", empty)
+    substitute = os.path.join(tree["audit"], "chain-" + "b" * 32)
+    attempts["create_substitute_chain"] = c.as_account(c.OTHER, "mkdir", substitute)
+    if os.path.isdir(substitute) and not os.path.islink(substitute):  # undo as root before C2 opens
+        os.rmdir(substitute)
+    if not os.path.lexists(empty):
+        c.make_dir(empty, c.SVC, 0o700)
     opened = c.as_account(c.SVC, "c2open", tree["audit"], c.CHAIN, pythonpath=src)
-    acl = c.operator_acl_check([tree["audit"]])
-    observed = {"set_acl": entry, "attempt": attempt, "c2": opened, "operator_check": acl}
-    if attempt.get("ok") is not True:
+    shown = sorted(name for name, result in attempts.items() if result.get("ok") is True)
+    reported = any(f.get("identity") == c.OTHER for f in acl)
+    observed = {"set_acl": entry, "attempts": attempts, "gap_shown_by": shown, "c2": opened, "operator_check": acl,
+                "macos_major": c.macos_major()}
+    if not shown or not reported:
         return c.evaluate("1-b", "gap shown", observed, False,
-                          c.Stop(3, "1-b shows no access: the ACL analysis (40_... section 1) is wrong; correct it"))
-    reported = any(f["identity"] == c.OTHER for f in acl)
-    return c.evaluate("1-b", "GAP SHOWN (not a success of a control): the rename may succeed although the mode is "
-                      "0700, C2 still opens; the operator check reports the entry", observed,
-                      entry["rc"] == 0 and opened.get("ok") is True and reported)
+                          c.Stop(3, "1-b shows no access through rename, removal or creation, or the entry is not "
+                                    "reported: the ACL analysis (40_... section 1) is wrong; correct it"))
+    return c.evaluate("1-b", "GAP SHOWN (not a success of a control): at least one of rename, removal of the empty "
+                      "chain directory or creation of a substitute succeeds although the mode is 0700; C2 still "
+                      "opens; the operator check reports the entry", observed,
+                      entry["rc"] == 0 and opened.get("ok") is True)
 
 
 def case_1c(base: str, src: str) -> dict:

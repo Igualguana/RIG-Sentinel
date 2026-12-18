@@ -62,17 +62,31 @@ def case_2b(base: str, src: str) -> dict:
     _valid(tree)
     entry = c.run(["chmod", "+a", c.OTHER + " allow search,delete_child,add_subdirectory", tree["parent"]])
     acl = c.operator_acl_check([tree["parent"]])
-    attempt = c.as_account(c.OTHER, "rename", tree["audit"], os.path.join(tree["parent"], RENAMED))
+    # R4.4 (ALT-4 P-3): two NAMED attempts, each recorded
+    attempts = {"rename_audit_root": c.as_account(c.OTHER, "rename", tree["audit"],
+                                                  os.path.join(tree["parent"], RENAMED))}
+    _restore(tree)
+    attempts["plant_beside_audit_root"] = c.as_account(c.OTHER, "mkdir", os.path.join(tree["parent"], "planted"))
     _restore(tree)
     opened = c.as_account(c.SVC, "c2open", tree["audit"], "-", pythonpath=src)
-    observed = {"set_acl": entry, "attempt": attempt, "c2": opened, "operator_check": acl}
-    if attempt.get("ok") is not True:
+    major = c.macos_major()
+    reported = any(f.get("identity") == c.OTHER for f in acl)
+    renamed = attempts["rename_audit_root"].get("ok") is True
+    planted = attempts["plant_beside_audit_root"].get("ok") is True
+    observed = {"set_acl": entry, "attempts": attempts, "c2": opened, "operator_check": acl, "macos_major": major}
+    if major == 15:
+        # documented platform difference (proposed 40_ section 1.5): no replacement of a NON-EMPTY 0700 audit root
+        # through the parent entry alone on macOS 15; the gap must then be shown by planting (F-RVSA9-01)
+        shown, rule = planted, "macOS 15: planting must succeed; the rename of the non-empty 0700 audit root is recorded"
+    else:
+        shown, rule = renamed, "macOS other than 15 (or unknown): the rename must succeed (as issued)"
+    observed["rule"] = rule
+    if not shown or not reported:
         return c.evaluate("2-b", "gap shown", observed, False,
-                          c.Stop(3, "2-b shows no access: the analysis (40_... section 4) is wrong; correct it"))
-    reported = any(f["identity"] == c.OTHER for f in acl)
-    return c.evaluate("2-b", "GAP SHOWN (not a success of a control): the rename may succeed although no mode bit "
-                      "allows it, C2 still accepts the parent; the operator check reports the entry", observed,
-                      entry["rc"] == 0 and opened.get("ok") is True and reported)
+                          c.Stop(3, "2-b shows no access (" + rule + "), or the parent entry is not reported: the "
+                                    "analysis (40_... section 4) is wrong; correct it"))
+    return c.evaluate("2-b", "GAP SHOWN (not a success of a control): " + rule + "; C2 still accepts the parent; the "
+                      "operator check reports the entry", observed, entry["rc"] == 0 and opened.get("ok") is True)
 
 
 def case_2c(base: str, src: str) -> dict:

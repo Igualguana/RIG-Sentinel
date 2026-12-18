@@ -446,6 +446,37 @@ def access_diagnosis(account: str) -> dict:
     return checks
 
 
+def macos_major() -> int | None:
+    """R4.4 (ALT-4): the macOS major version (15, 26, ...); None elsewhere or when unknown. Callers apply the strict
+    (issued) rule whenever this is not exactly a version with a natively documented difference."""
+    if system() != "macos":
+        return None
+    try:
+        return int(platform.mac_ver()[0].split(".")[0])
+    except (ValueError, IndexError):
+        return None
+
+
+def mask_realname(text: str) -> str:
+    """R4.4 (A4R43-O1, F-RVSA9-03): a group's RealName can carry an account name. Its value is replaced by a 16-hex
+    SHA-256 on the RealName line itself and on EVERY following continuation line that starts with a space or a tab,
+    whether or not the header line already had a value. Every other line (PrimaryGroupID, GroupMembership,
+    NestedGroups, GeneratedUID, ...) is kept, so the identity checks stay verifiable."""
+    out, in_realname = [], False
+    for line in text.splitlines():
+        if line.startswith("RealName:"):
+            in_realname = True
+            value = line[len("RealName:"):].strip()
+            out.append("RealName: <masked " + hashlib.sha256(value.encode("utf-8")).hexdigest()[:16] + ">"
+                       if value else "RealName:")
+        elif in_realname and line.startswith((" ", "\t")):
+            out.append(" <masked " + hashlib.sha256(line.strip().encode("utf-8")).hexdigest()[:16] + ">")
+        else:
+            in_realname = False
+            out.append(line)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
 def shared_group_assessment(gids: list[int], paths: list[str]) -> list[dict]:
     """N-3 phase 1: evidence about each shared group. It classifies NOTHING as safe: it records the group's
     definition, whether any harness path is owned by the group with a group-write bit, and any ACL entry naming it.
@@ -459,7 +490,10 @@ def shared_group_assessment(gids: list[int], paths: list[str]) -> list[dict]:
         if system() == "macos" and name:
             definition = run(["dscl", ".", "-read", "/Groups/" + name, "PrimaryGroupID", "GroupMembership",
                               "NestedGroups", "RealName"])
-            definition["stdout"], definition["stderr"] = redact(definition["stdout"]), redact(definition["stderr"])
+            # R4.4.1 (F-RVSA10-01): mask BEFORE redact(). redact() keeps only the tail of the text, so a RealName
+            # continuation line could otherwise be separated from its header and survive unmasked.
+            definition["stdout"] = redact(mask_realname(definition["stdout"]))
+            definition["stderr"] = redact(mask_realname(definition["stderr"]))
         elif system() == "linux":
             definition = run(["getent", "group", str(gid)])
         writable = []
@@ -660,7 +694,8 @@ def check_group_definitions(shared: list[int], machine: str) -> list[dict]:
         if entry is None or machine not in entry[1] or names.get(gid) != entry[0]:
             raise Stop(1, f"shared group {gid}({names.get(gid)}) is not on the closed list for {machine}")
         name, _, nested = entry
-        read = dscl_read("/Groups/" + name, ["PrimaryGroupID", "GroupMembership", "NestedGroups", "RealName"])
+        # R4.4 (A4R43-O1): RealName is not read; it was never used in any decision
+        read = dscl_read("/Groups/" + name, ["PrimaryGroupID", "GroupMembership", "NestedGroups"])
         values = read["values"]
         if values.get("PrimaryGroupID") != [str(gid)]:
             raise Stop(1, f"group {name}: PrimaryGroupID {values.get('PrimaryGroupID')} is not {gid}")

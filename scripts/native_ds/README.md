@@ -64,6 +64,14 @@ modes 0700/0711/0722/0733/0777 and a 0600 file, remove an empty directory and cr
 parent with an allow entry for the second UID. It never decides a capability, a case or a STOP. The DS-1 positive
 control opens both the parent and the moved directory, so it shows the harness can detect a directory rename.
 
+## ALT-4 cases and RealName masking (R4.4, proposed)
+
+1-b records three named attempts (rename the chain directory, remove the empty chain directory, create a substitute
+chain directory); the gap is shown if one succeeds. 2-b records the rename of the audit root and the planting of a
+directory beside it; on macOS 15 the planting must succeed (a non-empty 0700 audit root cannot be renamed there through
+the parent entry alone), elsewhere the rename must succeed. Either case raises STOP 3 when no access is shown or the
+entry is not reported. Group RealName values are never written: only a 16-hex digest.
+
 ## Files
 
 | File | Role |
