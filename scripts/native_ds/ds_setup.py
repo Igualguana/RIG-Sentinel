@@ -90,12 +90,14 @@ def teardown(base: str) -> dict:
         elif c.system() == "macos":
             log.append({"detach_skipped": unsafe or "no real directory at " + mount_point})
     c.delete_accounts(log)
+    accounts = c.accounts_absent()  # A5L-O1: the deletion is shown, not assumed from return codes
     removal = c.remove_base(base)  # R3: lstat first; a link or an unsafe directory is refused, never followed
     still_mounted = [m for m in (os.path.join(base, "vo_mnt"),) if os.path.ismount(m)]
     # cleanup failures stay visible (F-RVSA2-04 extended to teardown): never reported as DONE
     complete = not os.path.lexists(base) and not still_mounted and not removal.get("refused") and \
-        not removal.get("parent_left")
+        not removal.get("parent_left") and accounts["all_absent"]
     return {"log": log, "removal": removal, "removed": not os.path.lexists(base), "still_mounted": still_mounted,
+            "accounts_absent": accounts,
             "complete": complete, "pre_teardown_check": pre_check, "identity_checks": c.IDENTITY_CHECKS}
 
 

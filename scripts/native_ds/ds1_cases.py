@@ -27,9 +27,13 @@ def control(base: str, src: str) -> dict:
     """Positive control: the DS-1 attempt succeeds on a directory made writable for the second UID."""
     tree = c.build_case_tree(base, "control")
     os.chmod(tree["audit"], 0o777)
+    # R4.3 (A5M-S1, ALT-2): the moved directory is opened too. macOS refused the rename of a 0700 directory owned by
+    # the service UID even in a 0777 parent (A-5 Intel, run 50312183716); the control must show the harness CAN
+    # detect a successful directory rename by the second UID, whatever the platform needs on the moved directory.
+    os.chmod(tree["chain"], 0o777)
     attempt = c.as_account(c.OTHER, "rename", tree["chain"], os.path.join(tree["audit"], "chain-" + "f" * 32))
-    return c.evaluate("control", "the second UID's rename succeeds (the harness can detect access)",
-                      {"attempt": attempt}, attempt.get("ok") is True)
+    return c.evaluate("control", "the second UID's directory rename succeeds when the parent AND the moved directory "
+                      "are open (the harness can detect access)", {"attempt": attempt}, attempt.get("ok") is True)
 
 
 def baseline(base: str, src: str) -> dict:

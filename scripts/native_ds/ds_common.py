@@ -67,6 +67,9 @@ TOLERATED_GROUPS = {
 # F-RVSA5-03: GeneratedUIDs read and checked on every macOS verification, whatever groups are shared.
 GUID_CHECKED_GROUPS = ((12, "everyone"), (61, "localaccounts"), (98, "_lpadmin"))
 FORBIDDEN_GROUPS = ("admin", "_lpadmin", "wheel")
+# R4.2 (A4R4-M1): the attribute key forms accepted for a share point's exported path (dscl may print a native
+# attribute with or without its "dsAttrTypeNative:" prefix; no form is assumed to be present).
+SHARE_PATH_KEYS = ("directory_path", "dsAttrTypeNative:directory_path")
 IDENTITY_CHECKS: list[dict] = []  # every verification of this process; each script writes it to its evidence
 ACTIVE_BASE: str | None = None  # set by validate_base(); used by the share-point check (F-RVSA5-04)
 
@@ -670,27 +673,92 @@ def check_group_definitions(shared: list[int], machine: str) -> list[dict]:
     return out
 
 
-def check_share_points() -> list[dict]:
-    """R4 (F-RVSA5-04): tolerating group 701 needs every share point to export neither '/', nor an ancestor of the
-    base, nor the base or anything under it. Every share point is checked; a read failure is STOP 1."""
+def mask_path(path: str) -> str:
+    """R4.2/R4.3 (F-RVSA7-03): a path as written to distributed evidence. The component after /Users, /var/root,
+    /Volumes and /var/folders (with or without /private) is masked; nothing else of the path is changed."""
+    return re.sub(r"^(/private)?/(Users|var/root|Volumes|var/folders)/[^/]+",
+                  lambda m: (m.group(1) or "") + "/" + m.group(2) + "/<masked>", path)
+
+
+def text_digest(text: str) -> dict:
+    """R4.3 (F-RVSA7-03): a command's free text is not written to distributed evidence; only its length, a 16-hex
+    SHA-256 and whether it reports a missing key, which is what the share-point diagnosis needs."""
+    return {"length": len(text), "sha256_16": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
+            "no_such_key": "No such key" in text}
+
+
+def read_share_point(name: str, index: int) -> tuple[dict, dict]:
+    """R4.2 (A4R4-M1): read ONE share point's whole record (no key filter, so the real attribute form is seen).
+    The returned record holds only: rc, the attribute key NAMES present, for each accepted path key its masked
+    value(s), the count of unparsed lines and a digest of stderr (R4.3: never its text). Never the share point name
+    or a home path."""
+    result = run(["dscl", ".", "-read", "/SharePoints/" + name])
+    record: dict = {"index": index, "name_sha256_16": hashlib.sha256(name.encode("utf-8")).hexdigest()[:16],
+                    "rc": result["rc"], "stderr": text_digest(result["stderr"]), "unparsed_lines": 0}
+    keys: list[str] = []
+    values: dict[str, list[str]] = {}
+    key = None
+    for line in result["stdout"].splitlines():
+        if line.startswith(" ") and key is not None:
+            if key in SHARE_PATH_KEYS and line.strip():
+                values[key].append(line.strip())
+            continue
+        match = re.match(r"^((?:dsAttrType[A-Za-z]+:)?[A-Za-z0-9_.-]+):(?: (.*))?$", line)
+        if not match:
+            key = None
+            record["unparsed_lines"] += 1
+            continue
+        key = match.group(1)
+        keys.append(key)
+        if key in SHARE_PATH_KEYS:
+            values.setdefault(key, [])
+            if match.group(2) and match.group(2).strip():
+                values[key].append(match.group(2).strip())
+    record["keys"] = sorted(set(keys))
+    record["path_values"] = {k: [mask_path(v) for v in vs] for k, vs in sorted(values.items())}
+    return record, values
+
+
+def check_share_points(sink: list) -> list:
+    """R4 (F-RVSA5-04), R4.2 (A4R4-M1): tolerating group 701 needs every share point to export neither '/', nor an
+    ancestor of the base, nor the base or anything under it, compared after realpath and case-folding (APFS is
+    case-insensitive by default). Exactly one distinct, non-empty, absolute value is accepted per share point;
+    absent, empty, multi-valued, conflicting or unreadable values are STOP 1. Each record is appended to ``sink``
+    BEFORE it is judged, so the evidence shows what was read even after a STOP."""
     if ACTIVE_BASE is None:
         raise Stop(1, "share-point check without a validated base")
     real_base = os.path.realpath(ACTIVE_BASE)
-    protected = {os.path.realpath(p) for p in ancestors(real_base)}
+    protected = {os.path.realpath(p).casefold() for p in ancestors(real_base)}
     listed = run(["dscl", ".", "-list", "/SharePoints"])
     if listed["rc"] != 0:
         raise Stop(1, f"dscl could not list /SharePoints: rc {listed['rc']}")
-    out = []
-    for name in [line.strip() for line in listed["stdout"].splitlines() if line.strip()]:
-        read = dscl_read("/SharePoints/" + name, ["directory_path"])
-        exported = read["raw"].get("directory_path", "")
-        if not exported.startswith("/"):
-            raise Stop(1, f"share point {name}: directory_path {exported!r} is not an absolute path")
+    names = [line.strip() for line in listed["stdout"].splitlines() if line.strip()]
+    sink.append({"listed": len(names)})
+    for index, name in enumerate(names, 1):
+        record, values = read_share_point(name, index)
+        sink.append(record)
+        label = f"share point #{index} ({record['name_sha256_16']})"
+        if record["rc"] != 0:
+            raise Stop(1, f"{label}: dscl could not read it: rc {record['rc']}")
+        if record["unparsed_lines"]:  # R4.3 (F-RVSA7-02): an unrecognized line could hide a second value
+            raise Stop(1, f"{label}: {record['unparsed_lines']} dscl line(s) not recognized; the record is not trusted")
+        found = [v for k in SHARE_PATH_KEYS for v in values.get(k, [])]
+        if not found:
+            raise Stop(1, f"{label}: no exported path under any of {list(SHARE_PATH_KEYS)}; keys seen {record['keys']}")
+        if len(set(found)) != 1 or any(len(values.get(k, [])) > 1 for k in SHARE_PATH_KEYS):
+            raise Stop(1, f"{label}: exported path is ambiguous ({len(found)} values)")
+        exported = found[0]
+        if not exported.startswith("/") or "\x00" in exported:
+            raise Stop(1, f"{label}: exported path {mask_path(exported)!r} is not an absolute path")
         target = os.path.realpath(exported)
-        if target in protected or target.startswith(real_base + "/"):
-            raise Stop(1, f"share point {name} exports {target}, which is / , an ancestor of the base or under it")
-        out.append({"name": name, "directory_path": exported, "realpath": target})
-    return out
+        record["realpath"] = mask_path(target)
+        folded = target.casefold()
+        record["realpath_class"] = ("protected" if folded in protected else
+                                    "base-or-under" if folded.startswith(real_base.casefold() + "/") else "other")
+        if folded in protected or folded.startswith(real_base.casefold() + "/"):
+            raise Stop(1, f"{label} exports {mask_path(target)}: '/', an ancestor of the base, the base or under it")
+        record["result"] = "OK"
+    return sink
 
 
 def check_paths_for_groups(paths: list[str], gids: list[int], names: list[str]) -> list[dict]:
@@ -758,7 +826,7 @@ def verify_identities(paths: list[str], where: str) -> dict:
                     raise Stop(1, f"{name}: membership of {group} not shown absent: {member['stdout'].strip()}")
         record["definitions"] = check_group_definitions(shared, machine)
         if 701 in shared:
-            record["share_points"] = check_share_points()
+            check_share_points(record.setdefault("share_points", []))
         names = [TOLERATED_GROUPS[g][0] for g in shared]
         record["paths_checked"] = check_paths_for_groups(list(paths), shared, names)
         record["result"] = "OK"
@@ -805,6 +873,78 @@ def delete_accounts(log: list) -> None:
         elif system() == "macos":
             log.append(run(["dscl", ".", "-delete", "/Users/" + name]))
             log.append(run(["dscl", ".", "-delete", "/Groups/" + name]))
+
+
+def rename_semantics(root: str) -> dict:
+    """R4.3 (A5M-S1) DIAGNOSTIC ONLY: what the second UID can do in a directory, by the parent's mode or ACL and by the
+    mode of the entry it acts on. Each row records ok and errno. It never decides CAPABLE, a case or a STOP; its
+    only purpose is to show natively which rights macOS and Linux require for a directory rename."""
+    rows = []
+    make_dir(root, None, 0o755)
+    layouts = []
+    open_parent = os.path.join(root, "parent-0777")
+    make_dir(open_parent, None, 0o777)
+    layouts.append(("parent 0777, no ACL", open_parent))
+    acl_parent = os.path.join(root, "parent-0755-acl")
+    make_dir(acl_parent, None, 0o755)
+    if system() == "macos":
+        acl = run(["chmod", "+a", OTHER + " allow search,delete_child,add_subdirectory", acl_parent])
+    else:
+        acl = run(["setfacl", "-m", "u:" + OTHER + ":rwx", acl_parent])
+    layouts.append(("parent 0755 + allow entry for the second UID (as 1-b)", acl_parent))
+    for label, parent in layouts:
+        for mode in (0o700, 0o711, 0o722, 0o733, 0o777):  # 0722: write without search (RV-SA8, F-RVSA8-02)
+            moved = os.path.join(parent, f"dir-{mode:o}")
+            make_dir(moved, SVC, mode)
+            result = as_account(OTHER, "rename", moved, moved + ".renamed")
+            rows.append({"parent": label, "op": "rename directory (service-owned)", "entry_mode": oct(mode),
+                         "ok": result.get("ok"), "errname": result.get("errname")})
+        member = os.path.join(parent, "file-600")
+        make_file(member, SVC, 0o600)
+        result = as_account(OTHER, "rename", member, member + ".renamed")
+        rows.append({"parent": label, "op": "rename file (service-owned)", "entry_mode": "0o600",
+                     "ok": result.get("ok"), "errname": result.get("errname")})
+        empty = os.path.join(parent, "empty-700")
+        make_dir(empty, SVC, 0o700)
+        result = as_account(OTHER, "rmdir", empty)
+        rows.append({"parent": label, "op": "rmdir empty directory (service-owned)", "entry_mode": "0o700",
+                     "ok": result.get("ok"), "errname": result.get("errname")})
+        result = as_account(OTHER, "mkdir", os.path.join(parent, "planted"))
+        rows.append({"parent": label, "op": "mkdir", "entry_mode": None,
+                     "ok": result.get("ok"), "errname": result.get("errname")})
+    return {"acl_set_rc": acl["rc"], "rows": rows,
+            "note": "diagnostic only; never a pass, a fail or a STOP; see CC-SA-R4.3 A5M-S1"}
+
+
+def accounts_absent() -> dict:
+    """A5L-O1: after delete_accounts(), show that neither test account nor its group still exists.
+    Linux: the NSS lookups pwd.getpwnam / grp.getgrnam must raise KeyError. macOS: the local directory node is the
+    authority: `dscl . -read /Users/<n>` and `/Groups/<n>` must fail with eDSRecordNotFound. Any other answer,
+    including a lookup error, is 'present' or 'unverified', and the account is NOT shown absent (fail-closed)."""
+    import grp  # POSIX only
+    import pwd  # POSIX only
+
+    out: dict = {}
+    for name in (SVC, OTHER):
+        record: dict = {}
+        if system() == "macos":
+            for kind in ("Users", "Groups"):
+                result = run(["dscl", ".", "-read", "/" + kind + "/" + name, "RecordName"])
+                text = result["stdout"] + result["stderr"]
+                record[kind.lower()] = ("absent" if result["rc"] != 0 and "eDSRecordNotFound" in text
+                                        else "present" if result["rc"] == 0 else "unverified")
+        else:
+            for kind, lookup in (("users", pwd.getpwnam), ("groups", grp.getgrnam)):
+                try:
+                    lookup(name)
+                    record[kind] = "present"
+                except KeyError:
+                    record[kind] = "absent"
+                except Exception as error:  # an NSS failure is never "absent"
+                    record[kind] = "unverified: " + type(error).__name__
+        out[name] = record
+    out["all_absent"] = all(value == "absent" for name in (SVC, OTHER) for value in out[name].values())
+    return out
 
 
 def uid_of(name: str) -> int:

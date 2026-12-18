@@ -44,10 +44,25 @@ is on the closed list `TOLERATED_GROUPS` (gid, name, machine and exact `dscl` de
 checked against the `GeneratedUID` read on the runner) and `verify_identities()` finds no route to a right: no
 `sudo`, no `admin`/`_lpadmin`/`wheel` membership, no group-write bit and no ACL entry for the group on any checked
 path (any `allow` entry for `everyone` is STOP), and, for group 701 (arm64 only), no share point exporting `/`, an
-ancestor of the base or anything under it. It runs at account creation, after the source copy in setup, right after
+ancestor of the base or anything under it (R4.2: the whole share-point record is read, the path is accepted under
+`directory_path` or `dsAttrTypeNative:directory_path` only if exactly one absolute value exists, compared after
+realpath and case-folding; the evidence keeps key names and masked paths only). It runs at account creation, after the source copy in setup, right after
 every `build_case_tree()` (and DS-6's extra `anc/audit` nodes), and before teardown. Any read failure (`dscl`,
 `ls -le`, `getfacl`, `id`) is STOP 1. In `cases` mode the report counts a run only if every identity check says `OK`,
 `setup.json` holds the `accounts` and `setup` checks, and the check before teardown says `OK` (RV-SA6).
+
+## Teardown account check (A5L-O1)
+
+After the accounts are deleted, teardown shows they are gone (Linux: NSS lookups fail; macOS: `dscl` reports
+eDSRecordNotFound for both users and groups). Anything else makes the teardown INCOMPLETE, which the report treats
+as STOP.
+
+## Rename semantics (R4.3, A5M-S1)
+
+The probe records a diagnostic matrix (`rename_semantics`): as the second UID, rename service-owned directories of
+modes 0700/0711/0722/0733/0777 and a 0600 file, remove an empty directory and create one, in a 0777 parent and in a 0755
+parent with an allow entry for the second UID. It never decides a capability, a case or a STOP. The DS-1 positive
+control opens both the parent and the moved directory, so it shows the harness can detect a directory rename.
 
 ## Files
 

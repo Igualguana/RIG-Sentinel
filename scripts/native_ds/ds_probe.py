@@ -74,6 +74,10 @@ def probe(repo: str, evidence: str, base: str) -> dict:
         c.make_dir(scratch, None, 0o755)
         c.make_dir(os.path.join(scratch, "svc"), c.SVC, 0o700)
         c.make_dir(os.path.join(scratch, "other"), c.OTHER, 0o711)  # V-3: the service UID must reach the file
+        try:  # R4.3 (A5M-S1, ALT-1): diagnostic matrix; a failure here is recorded, never a capability
+            caps["rename_semantics"] = c.rename_semantics(os.path.join(scratch, "semantics"))
+        except Exception as error:
+            caps["rename_semantics"] = {"error": type(error).__name__ + ": " + str(error)[:200]}
         c2 = c.as_account(c.SVC, "c2open", os.path.join(scratch, "svc"), "-", pythonpath=src)
         caps["c2_importable_as_svc"] = c2
         if not c2.get("ok"):
