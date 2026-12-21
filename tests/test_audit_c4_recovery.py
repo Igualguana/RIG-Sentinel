@@ -2631,15 +2631,25 @@ def _enclosing_function(tree):
 
 
 def test_dv1_private_platform_attribute_is_read_at_a_single_site():
-    """T-DV1 (H-32, A2 / DV-1): the only private C2-C attribute recovery.py touches is ``ChainDirectory._kind``,
-    read once, inside ``_platform_of``. No other private attribute of ChainDirectory / SafeReadFile is accessed."""
+    """T-DV1 (H-32, A2 / DV-1), H2-1 (CC-C4) form: recovery.py reads **no** private attribute of ChainDirectory /
+    SafeReadFile; the platform comes from the public ``platform_kind`` (CC-C2). The name is the ratified identifier
+    (H1-Q1 (a)). Two conditions (P-2): no direct access such as ``obj._kind``, and no equivalent access through
+    ``getattr`` / ``setattr`` / ``hasattr`` / ``delattr`` or through a string literal naming a private attribute."""
     private = _c2_private_names()
     assert {"_kind", "_fd", "_path", "_identities"} <= private  # the check is not vacuous
     tree = _tree()
     owner = _enclosing_function(tree)
     sites = [(owner[node], node.attr, ast.unparse(node.value)) for node in ast.walk(tree)
              if isinstance(node, ast.Attribute) and node.attr in private]
-    assert sites == [("_platform_of", "_kind", "chain_directory")]
+    assert sites == []
+    reflective = [(owner[node], ast.unparse(node)) for node in ast.walk(tree)
+                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                  and node.func.id in {"getattr", "setattr", "hasattr", "delattr"} and len(node.args) >= 2
+                  and isinstance(node.args[1], ast.Constant) and node.args[1].value in private]
+    assert reflective == []
+    literals = [(owner[node], node.value) for node in ast.walk(tree)
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in private]
+    assert literals == []
 
 
 # IFACE (B6-R8) section 1 rule 2, the names it enumerates, plus the public names ratified under DV-7 (A2-A8 matrix, A5

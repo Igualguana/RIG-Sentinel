@@ -555,10 +555,8 @@ def _check_arguments(chain_directory: object, limits: object) -> None:
 
 
 def _platform_of(chain_directory: ChainDirectory) -> Platform:
-    # Documented private coupling (as C3's L-2 does for AuditDirectory._kind): the platform kind is a fact the
-    # directory object already holds; reading it performs no I/O. C2-C exposes no public accessor for it.
-    kind = chain_directory._kind
-    return Platform.NT if kind == "nt" else Platform.POSIX
+    # Public C2-C accessor (CC-C2, K-b1): a fact fixed when the directory was opened; no I/O; readable after close.
+    return Platform.NT if chain_directory.platform_kind == "nt" else Platform.POSIX
 
 
 def _segment_number(name: str) -> int | None:
