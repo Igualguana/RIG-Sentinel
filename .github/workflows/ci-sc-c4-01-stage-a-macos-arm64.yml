@@ -8,17 +8,11 @@ name: RIG Sentinel SC-C4-01 Stage A (macOS Apple Silicon)
 # required check; branch protection and every existing workflow are unchanged. This is the macOS arm64 workflow,
 # kept separate for runner capacity; the runner label is pinned to macos-26 and the job fails unless both the runner
 # and the interpreter are arm64.
+# EX-A5M-ARM64-R441 (temporary branch only, never merged): A-5 cases on push to this branch; this platform only.
 
 on:
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: "probe = capability probe only; cases = DS-1, DS-2, DS-6"
-        type: choice
-        options: [probe, cases]
-        default: probe
+  push:
+    branches: [genesis/tmp-a5-macos-arm64-r441]
 
 permissions:
   contents: read
@@ -30,7 +24,7 @@ concurrency:
 env:
   PYTHONDONTWRITEBYTECODE: "1"
   PYTHONUTF8: "1"
-  DS_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'probe' }}
+  DS_MODE: cases
   SAFEPATH_BLOB: b7e6c145e15f2de0240353d87d029f063a257b75
 
 jobs:
