@@ -92,6 +92,11 @@ class StorageErrorCode(StrEnum):
     SINK_SEALED = "sink_sealed"  # the writer is sealed or closed; no further write is made
     SINK_BUSY = "sink_busy"  # concurrent entry refused; writes never interleave
     KEY_CHANGE_REQUIRES_ROTATION = "key_change_requires_rotation"  # supplied keys differ from the anchored ones
+    # Recovery (B2-M2-C4-H2, D-C4-7 / H2-D7; additive): reserved for the refusals of the locked recovery
+    RECOVERY_PLAN_STALE = "recovery_plan_stale"  # the state digest under the lock differs from the plan's
+    RECOVERY_PROHIBITED = "recovery_prohibited"  # the plan is invalid or consumed, or the state is not eligible
+    STATE_UNSTABLE = "state_unstable"  # the state changed while it was re-classified under the lock
+    KEY_UNAVAILABLE = "key_unavailable"  # the re-classification lacks a key it needs
     # Internal invariants (splice proof)
     INTERNAL_INVARIANT = "internal_invariant"
 
